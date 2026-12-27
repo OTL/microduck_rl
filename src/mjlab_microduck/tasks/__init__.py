@@ -640,11 +640,16 @@ register_mjlab_task(
 from .qdd_biped_real import (
     EXPERIMENT_NAME as _QDD_REAL_EXPERIMENT,
     FLAT_ITERATIONS as _QDD_FLAT_REAL_ITERATIONS,
+    FLAT_REAL_IMU_TASK_ID as _QDD_FLAT_REAL_IMU_TASK_ID,
     FLAT_REAL_TASK_ID as _QDD_FLAT_REAL_TASK_ID,
+    IMU_EXPERIMENT_NAME as _QDD_REAL_IMU_EXPERIMENT,
     ROUGH_ITERATIONS as _QDD_ROUGH_REAL_ITERATIONS,
+    ROUGH_REAL_IMU_TASK_ID as _QDD_ROUGH_REAL_IMU_TASK_ID,
     ROUGH_REAL_TASK_ID as _QDD_ROUGH_REAL_TASK_ID,
     make_qdd_biped_flat_real_env_cfg,
+    make_qdd_biped_flat_real_imu_env_cfg,
     make_qdd_biped_rough_real_env_cfg,
+    make_qdd_biped_rough_real_imu_env_cfg,
     real_policy_io_onnx_metadata as _qdd_real_policy_io_onnx_metadata,
 )
 
@@ -661,6 +666,14 @@ class QddFlatRealOnPolicyRunner(MicroduckOnPolicyRunner):
 
 class QddRoughRealOnPolicyRunner(QddFlatRealOnPolicyRunner):
     _task = _QDD_ROUGH_REAL_TASK_ID
+
+
+class QddFlatRealImuOnPolicyRunner(QddFlatRealOnPolicyRunner):
+    _task = _QDD_FLAT_REAL_IMU_TASK_ID
+
+
+class QddRoughRealImuOnPolicyRunner(QddFlatRealOnPolicyRunner):
+    _task = _QDD_ROUGH_REAL_IMU_TASK_ID
 
 
 register_mjlab_task(
@@ -680,6 +693,24 @@ register_mjlab_task(
         QddBipedRlCfg, experiment_name=_QDD_REAL_EXPERIMENT, run_name="rough", max_iterations=_QDD_ROUGH_REAL_ITERATIONS
     ),
     runner_cls=QddRoughRealOnPolicyRunner,
+)
+register_mjlab_task(
+    task_id=_QDD_FLAT_REAL_IMU_TASK_ID,
+    env_cfg=make_qdd_biped_flat_real_imu_env_cfg(),
+    play_env_cfg=make_qdd_biped_flat_real_imu_env_cfg(play=True),
+    rl_cfg=_arms_rl(
+        QddBipedRlCfg, experiment_name=_QDD_REAL_IMU_EXPERIMENT, run_name="flat", max_iterations=_QDD_FLAT_REAL_ITERATIONS
+    ),
+    runner_cls=QddFlatRealImuOnPolicyRunner,
+)
+register_mjlab_task(
+    task_id=_QDD_ROUGH_REAL_IMU_TASK_ID,
+    env_cfg=make_qdd_biped_rough_real_imu_env_cfg(),
+    play_env_cfg=make_qdd_biped_rough_real_imu_env_cfg(play=True),
+    rl_cfg=_arms_rl(
+        QddBipedRlCfg, experiment_name=_QDD_REAL_IMU_EXPERIMENT, run_name="rough", max_iterations=_QDD_ROUGH_REAL_ITERATIONS
+    ),
+    runner_cls=QddRoughRealImuOnPolicyRunner,
 )
 register_mjlab_task(
     task_id=_QDD_JUMP_ARMS_TASK_ID,

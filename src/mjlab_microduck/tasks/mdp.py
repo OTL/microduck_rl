@@ -10122,10 +10122,41 @@ class QddRealJointPositionAction(BusTrackingJointPositionAction):
         self._sub = 0
         self._q_hist = torch.zeros(n, self._dec, nj, device=dev)
         self._dq_hist = torch.zeros(n, self._dec, nj, device=dev)
+        # gravity direction as the controller estimates it (cfg.gravity_filter_kp)
+        self._up = torch.zeros(n, 3, device=dev)
+        self._v_prev = torch.zeros(n, 3, device=dev)
+        self._mahony_kp = torch.zeros(n, 1, device=dev)
 
     def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
         super().reset(env_ids)
-        self._fresh[env_ids if env_ids is not None else slice(None)] = True
+        i = env_ids if env_ids is not None else slice(None)
+        self._fresh[i] = True
+        if self.cfg.gravity_filter_kp is not None:
+            lo, hi = self.cfg.gravity_filter_kp
+            self._mahony_kp[i] = lo + (hi - lo) * torch.rand_like(self._mahony_kp[i])
+
+    def _filter_gravity(self) -> None:
+        """One step of the controller's Mahony filter (mochi_core estimator.rs) on the torso's
+        own acceleration: accelerations count as tilt, and dropping the samples outside
+        0.5-1.5 g (foot strikes) leaves a bias of 2-6 deg while walking (sim bridge, 2026-12-27)."""
+        data = self._entity.data
+        true_up = -data.projected_gravity_b
+        v = data.root_link_lin_vel_w
+        dt = self._env_ref.physics_dt
+        acc_w = (v - self._v_prev) / dt
+        acc_w[:, 2] += 9.81
+        self._v_prev = v.clone()
+        a = quat_apply_inverse(data.root_link_quat_w, acc_w)
+        n = torch.linalg.norm(a, dim=1, keepdim=True)
+        near_g = (n > 0.5 * 9.81) & (n < 1.5 * 9.81)
+        e = torch.linalg.cross(a / n.clamp(min=1e-3), self._up)
+        w = data.root_link_ang_vel_b + torch.where(near_g, self._mahony_kp * e, torch.zeros_like(e))
+        up = self._up + torch.linalg.cross(self._up, w) * dt
+        up = up / torch.linalg.norm(up, dim=1, keepdim=True).clamp(min=1e-3)
+        self._up = torch.nan_to_num(torch.where(self._fresh[:, None], true_up, up))
+
+    def measured_gravity(self) -> torch.Tensor:
+        return torch.where(self._fresh[:, None], self._entity.data.projected_gravity_b, -self._up)
 
     def _encoder(self) -> torch.Tensor:
         """Motor-side joint angle: q + 0 deg error + flex + gear play."""
@@ -10145,6 +10176,8 @@ class QddRealJointPositionAction(BusTrackingJointPositionAction):
 
     def apply_actions(self) -> None:
         q, dq = self._encoder(), self._entity.data.joint_vel
+        if self.cfg.gravity_filter_kp is not None:
+            self._filter_gravity()
         i = min(self._sub, self._dec - 1)
         self._q_hist[:, i] = q
         self._dq_hist[:, i] = dq
@@ -10166,6 +10199,8 @@ class QddRealJointPositionAction(BusTrackingJointPositionAction):
 
 @_dataclass(kw_only=True)
 class QddRealJointPositionActionCfg(_JointPositionActionCfgBase):
+    gravity_filter_kp: tuple[float, float] | None = None  # 1/s, per env: the controller's Mahony kp
+
     def build(self, env: ManagerBasedRlEnv) -> QddRealJointPositionAction:
         return QddRealJointPositionAction(self, env)
 
@@ -10182,6 +10217,16 @@ def qdd_measured_joint_vel(env: ManagerBasedRlEnv, action_name: str = "joint_pos
     term = env.action_manager.get_term(action_name)
     assert isinstance(term, QddRealJointPositionAction)
     return term.measured_vel()
+
+
+def qdd_estimated_gravity(
+    env: ManagerBasedRlEnv, max_angle_deg: float = 0.0, action_name: str = "joint_pos"
+) -> torch.Tensor:
+    """OBS: projected gravity from the controller's filter (gravity_filter_kp), with the IMU
+    misalignment of projected_gravity_imu_misaligned."""
+    term = env.action_manager.get_term(action_name)
+    assert isinstance(term, QddRealJointPositionAction) and term.cfg.gravity_filter_kp is not None
+    return quat_apply(_imu_misalignment_quat(env, math.radians(max_angle_deg)), term.measured_gravity())
 
 
 def height_scan_blurred(env: ManagerBasedRlEnv, sensor_name: str, noise_m: float) -> torch.Tensor:

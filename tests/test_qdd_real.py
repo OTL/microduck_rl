@@ -8,6 +8,7 @@ import torch
 import mjlab_microduck.tasks  # noqa: F401  (registers the tasks)
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.tasks.registry import load_env_cfg, load_rl_cfg
+from mjlab.utils.lab_api.math import quat_apply
 
 from mjlab_microduck.robot import qdd_biped_constants as rc
 from mjlab_microduck.tasks import qdd_biped_arms as A
@@ -143,3 +144,35 @@ def test_policy_io_gains():
     assert (kp["l_elbow"], kd["l_elbow"]) == (10.0, 0.1)
     assert io["observation"]["dim"] == 53
     json.dumps(io)
+
+
+def test_imu_variant_estimates_gravity_like_the_controller():
+    """RealImu: own checkpoints, same actor inputs; the filter starts at the truth and a
+    steady forward acceleration pulls its gravity backward (Mahony, robot.toml mahony_kp)."""
+    assert load_rl_cfg(R.FLAT_REAL_IMU_TASK_ID).experiment_name == R.IMU_EXPERIMENT_NAME != R.EXPERIMENT_NAME
+    assert load_rl_cfg(R.ROUGH_REAL_IMU_TASK_ID).experiment_name == R.IMU_EXPERIMENT_NAME
+    base, cfg = load_env_cfg(R.FLAT_REAL_TASK_ID), load_env_cfg(R.FLAT_REAL_IMU_TASK_ID)
+    for group in ("actor", "critic"):
+        assert list(cfg.observations[group].terms) == list(base.observations[group].terms)
+    assert base.actions["joint_pos"].gravity_filter_kp is None
+    cfg.scene.num_envs = 4
+    cfg.events.pop("push_robot")
+    env = ManagerBasedRlEnv(cfg=cfg, device="cpu")
+    try:
+        env.reset()
+        term, data = env.action_manager.get_term("joint_pos"), env.scene["robot"].data
+        assert torch.allclose(term.measured_gravity(), data.projected_gravity_b)
+        obs, *_ = env.step(torch.zeros(4, 14))
+        assert obs["actor"].shape == (4, 53)
+        assert torch.linalg.norm(term.measured_gravity() - data.projected_gravity_b, dim=1).max() < 0.05
+        # the filter alone: upright, still, but gaining 2 m/s^2 forward for 1 s
+        term._up[:] = -data.projected_gravity_b
+        before = term.measured_gravity()[:, 0].clone()
+        ahead = torch.nn.functional.normalize(quat_apply(data.root_link_quat_w, torch.tensor([[1.0, 0, 0]] * 4)), dim=1)
+        spin = data.root_link_ang_vel_b.abs().max().item()
+        for _ in range(int(1.0 / env.physics_dt)):
+            term._v_prev = data.root_link_lin_vel_w - 2.0 * env.physics_dt * ahead
+            term._filter_gravity()
+        assert (term.measured_gravity()[:, 0] - before).max() < -0.03 + spin
+    finally:
+        env.close()

@@ -22,6 +22,11 @@ What changes against qdd_biped_arms.py:
         train ...Rough-QddBipedArmsReal --agent.resume True  (same logs directory)
     keeps the walking directions and only adds the ground. The staged costs below are on one
     iteration axis for both.
+...RealImu: the same two tasks (own experiment name), but the actor's gravity comes from the
+controller's filter and the legs are softer. In the robo repo's sim bridge arms14_flat falls
+forward 2-4 s into a 0.2-0.3 m/s walk; with rigid legs, or a filter that trusts the
+accelerometer less (mahony_kp 0.05), it does not: the estimate drifts 2-6 deg backward.
+
 The actor's 53 inputs and 14 outputs are unchanged: the controller runs it like arms14_flat.
 """
 
@@ -43,6 +48,9 @@ from mjlab_microduck.tasks.qdd_biped_velocity_env_cfg import NUM_STEPS_PER_ENV
 FLAT_REAL_TASK_ID = "Mjlab-Velocity-Flat-QddBipedArmsReal"
 ROUGH_REAL_TASK_ID = "Mjlab-Velocity-Rough-QddBipedArmsReal"
 EXPERIMENT_NAME = "qdd_biped_walk_real"  # both tasks: rough resumes flat
+FLAT_REAL_IMU_TASK_ID = "Mjlab-Velocity-Flat-QddBipedArmsRealImu"
+ROUGH_REAL_IMU_TASK_ID = "Mjlab-Velocity-Rough-QddBipedArmsRealImu"
+IMU_EXPERIMENT_NAME = "qdd_biped_walk_real_imu"
 FLAT_ITERATIONS = 2_500
 ROUGH_ITERATIONS = 3_000  # on top of the flat run
 
@@ -65,6 +73,9 @@ COMMAND_DELAY_STEPS = (1, 3)
 FLEX_STIFFNESS_RANGE = (80.0, 400.0)
 FLEX_ANKLE_FACTOR = (0.4, 0.6)
 BACKLASH_HALF_RAD = (0.0015, 0.003)  # half of 0.17-0.34 deg play
+# RealImu: the controller's gravity filter (robot.toml mahony_kp = 1.0) and softer legs
+GRAVITY_FILTER_KP = (0.5, 1.5)  # 1/s
+IMU_FLEX_STIFFNESS_RANGE = (60.0, 250.0)
 KD_RANGE = (0.7, 1.2)
 ENCODER_BIAS = (-0.03, 0.03)  # rad: the ankle zeros were off by 1.0 / 1.35 deg
 TORSO_MASS_RANGE = (0.9, 1.2)  # wiring, covers: the built torso is ~0.1 kg over the model
@@ -141,7 +152,7 @@ def _leg_gains(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
     robot.articulation = replace(robot.articulation, actuators=acts)
 
 
-def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
+def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, imu: bool) -> None:
     robot = cfg.scene.entities["robot"]
     robot.spec_fn = partial(_real_spec, robot.spec_fn)
     acts = robot.articulation.actuators
@@ -151,7 +162,7 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
     cfg.events.pop("randomize_pd_gains", None)
     flex = dict(
         kp_range=(0.9, 1.1),
-        stiffness_range=FLEX_STIFFNESS_RANGE,
+        stiffness_range=IMU_FLEX_STIFFNESS_RANGE if imu else FLEX_STIFFNESS_RANGE,
         soft_joints=r".*_ankle_pitch",
         soft_factor_range=FLEX_ANKLE_FACTOR,
         backlash_rad_range=BACKLASH_HALF_RAD,
@@ -185,8 +196,8 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
     cfg.events["randomize_mass_inertia"].params["alpha_range"] = tuple(math.log(x) / 2.0 for x in TORSO_MASS_RANGE)
 
 
-def _real_signals(cfg: ManagerBasedRlEnvCfg) -> None:
-    """Target ramp, encoder-side joint angles, averaged velocities."""
+def _real_signals(cfg: ManagerBasedRlEnvCfg, play: bool, imu: bool) -> None:
+    """Target ramp, encoder-side joint angles, averaged velocities; imu: estimated gravity."""
     cfg.actions["joint_pos"] = microduck_mdp.QddRealJointPositionActionCfg(**vars(cfg.actions["joint_pos"]))
     actor = cfg.observations["actor"].terms
     for name, func in (
@@ -195,6 +206,11 @@ def _real_signals(cfg: ManagerBasedRlEnvCfg) -> None:
     ):
         actor[name].func = func
         actor[name].params = {}
+    if imu:
+        cfg.actions["joint_pos"].gravity_filter_kp = (1.0, 1.0) if play else GRAVITY_FILTER_KP
+        g = actor["projected_gravity"]
+        g.func = microduck_mdp.qdd_estimated_gravity
+        g.params = {"max_angle_deg": g.params["max_angle_deg"]}
 
 
 def _commands(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
@@ -223,7 +239,7 @@ def _rewards(cfg: ManagerBasedRlEnvCfg, kind: str) -> None:
     r["gait_swing_height"].weight = SWING_HEIGHT_WEIGHT[kind]
 
 
-def _make(kind: str, play: bool) -> ManagerBasedRlEnvCfg:
+def _make(kind: str, play: bool, imu: bool = False) -> ManagerBasedRlEnvCfg:
     from mjlab_microduck.tasks.qdd_biped_rough_env_cfg import FEET_FLAT_WEIGHT_ROUGH, make_qdd_biped_rough_env_cfg
     from mjlab_microduck.tasks.qdd_biped_velocity_env_cfg import make_qdd_biped_velocity_env_cfg
 
@@ -257,8 +273,8 @@ def _make(kind: str, play: bool) -> ManagerBasedRlEnvCfg:
     A._add_walk_bus_cost(cfg, BUS_STAGES_IT)
     if kind == "rough":  # only the spikes pay on rough ground (qdd_biped_arms ROUGH_BUS_THRESHOLD_A)
         cfg.rewards["bus_current"].params["threshold_a"] = A.ROUGH_BUS_THRESHOLD_A
-    _real_robot(cfg, play)
-    _real_signals(cfg)
+    _real_robot(cfg, play, imu)
+    _real_signals(cfg, play, imu)
     _commands(cfg, play)
     _rewards(cfg, kind)
     if play:
@@ -272,6 +288,14 @@ def make_qdd_biped_flat_real_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg
 
 def make_qdd_biped_rough_real_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     return _make("rough", play)
+
+
+def make_qdd_biped_flat_real_imu_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    return _make("flat", play, imu=True)
+
+
+def make_qdd_biped_rough_real_imu_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    return _make("rough", play, imu=True)
 
 
 def build_real_policy_io(task: str) -> dict:
