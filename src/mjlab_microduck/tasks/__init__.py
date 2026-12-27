@@ -635,6 +635,52 @@ register_mjlab_task(
     ),
     runner_cls=QddRoughArmsOnPolicyRunner,
 )
+# Walking again with the assembled robot's gains, delays, flex and joint zeros, following
+# every direction (tasks/qdd_biped_real.py). One experiment name: rough resumes flat.
+from .qdd_biped_real import (
+    EXPERIMENT_NAME as _QDD_REAL_EXPERIMENT,
+    FLAT_ITERATIONS as _QDD_FLAT_REAL_ITERATIONS,
+    FLAT_REAL_TASK_ID as _QDD_FLAT_REAL_TASK_ID,
+    ROUGH_ITERATIONS as _QDD_ROUGH_REAL_ITERATIONS,
+    ROUGH_REAL_TASK_ID as _QDD_ROUGH_REAL_TASK_ID,
+    make_qdd_biped_flat_real_env_cfg,
+    make_qdd_biped_rough_real_env_cfg,
+    real_policy_io_onnx_metadata as _qdd_real_policy_io_onnx_metadata,
+)
+
+
+class QddFlatRealOnPolicyRunner(MicroduckOnPolicyRunner):
+    """Attaches the walking policy_io with the assembled robot's gains to every checkpoint ONNX."""
+
+    _task = _QDD_FLAT_REAL_TASK_ID
+
+    def save(self, path: str, infos=None):
+        super().save(path, infos)
+        _attach_onnx_metadata(self, path, lambda: _qdd_real_policy_io_onnx_metadata(self._task), "policy_io (real)")
+
+
+class QddRoughRealOnPolicyRunner(QddFlatRealOnPolicyRunner):
+    _task = _QDD_ROUGH_REAL_TASK_ID
+
+
+register_mjlab_task(
+    task_id=_QDD_FLAT_REAL_TASK_ID,
+    env_cfg=make_qdd_biped_flat_real_env_cfg(),
+    play_env_cfg=make_qdd_biped_flat_real_env_cfg(play=True),
+    rl_cfg=_arms_rl(
+        QddBipedRlCfg, experiment_name=_QDD_REAL_EXPERIMENT, run_name="flat", max_iterations=_QDD_FLAT_REAL_ITERATIONS
+    ),
+    runner_cls=QddFlatRealOnPolicyRunner,
+)
+register_mjlab_task(
+    task_id=_QDD_ROUGH_REAL_TASK_ID,
+    env_cfg=make_qdd_biped_rough_real_env_cfg(),
+    play_env_cfg=make_qdd_biped_rough_real_env_cfg(play=True),
+    rl_cfg=_arms_rl(
+        QddBipedRlCfg, experiment_name=_QDD_REAL_EXPERIMENT, run_name="rough", max_iterations=_QDD_ROUGH_REAL_ITERATIONS
+    ),
+    runner_cls=QddRoughRealOnPolicyRunner,
+)
 register_mjlab_task(
     task_id=_QDD_JUMP_ARMS_TASK_ID,
     env_cfg=make_qdd_biped_jump_arms_env_cfg(),
