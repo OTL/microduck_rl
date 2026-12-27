@@ -1,6 +1,7 @@
 """MDP functions for microduck tasks"""
 
 import math
+import re
 import os
 from dataclasses import dataclass as _dataclass
 
@@ -18,7 +19,7 @@ from mjlab.tasks.velocity.mdp import observations as _velocity_obs
 from mjlab.managers.command_manager import CommandTerm
 from mjlab.managers import CommandTermCfg, RewardTermCfg
 from mjlab.managers.event_manager import requires_model_fields
-from mjlab.utils.lab_api.math import matrix_from_quat, wrap_to_pi, quat_apply, quat_apply_inverse, quat_from_angle_axis
+from mjlab.utils.lab_api.math import matrix_from_quat, wrap_to_pi, quat_apply, quat_apply_inverse, quat_from_angle_axis, yaw_quat
 from rsl_rl.algorithms.ppo import PPO as _PPO
 
 # ---------------------------------------------------------------------------
@@ -76,6 +77,7 @@ print("[mdp] Patches 1-2 active: NaN-safe reward/advantage")
 # ---------------------------------------------------------------------------
 from mjlab.rl import exporter_utils as _exporter_utils  # noqa: E402
 from mjlab.envs.mdp.actions import JointPositionAction as _JointAction  # noqa: E402
+from mjlab.envs.mdp.actions import JointPositionActionCfg as _JointPositionActionCfgBase  # noqa: E402
 
 def _get_base_metadata_no_passive(env, run_path):
     robot = env.scene["robot"]
@@ -3601,6 +3603,24 @@ def reward_weight(
         if env.common_step_counter > stage["step"]:
             term_cfg.weight = stage["weight"]
     return torch.tensor([term_cfg.weight])
+
+
+def reward_param_stages(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    reward_name: str,
+    param: str,
+    stages: list[dict],
+) -> torch.Tensor:
+    """Step-staged reward PARAMETER curriculum (like reward_weight, for one entry of the
+    term's params): ``stages`` is a list of ``{"step": int, "value": float}``; the value of
+    the latest elapsed stage is written to the live RewardManager term cfg."""
+    del env_ids
+    term_cfg = env.reward_manager.get_term_cfg(reward_name)
+    for stage in stages:
+        if env.common_step_counter >= stage["step"]:
+            term_cfg.params[param] = stage["value"]
+    return torch.tensor([float(term_cfg.params[param])])
 
 
 def com_range_curriculum(
@@ -7669,3 +7689,2687 @@ def roulade_lateral_velocity_penalty(
     """Body-frame lateral (y) linear velocity² — keeps the roll straight."""
     asset: Entity = env.scene[asset_cfg.name]
     return torch.nan_to_num(asset.data.root_link_lin_vel_b[:, 1].pow(2), nan=0.0)
+
+
+# =============================================================================
+# QDD biped (Mjlab-Velocity-Flat-QddBiped) — robot repo robot/model.py knee_max
+# =============================================================================
+# Pose-dependent knee limit: with the hip extended, a deeply folded knee brings
+# the ankle motor / heel into the roll motor and yaw bracket behind the hip.
+# Step function ported verbatim from robot/model.py knee_max():
+#   hip_pitch >   0 deg -> knee <=  80 deg
+#   hip_pitch > -15 deg -> knee <=  90 deg
+#   hip_pitch > -30 deg -> knee <= 100 deg
+#   hip_pitch > -45 deg -> knee <= 110 deg
+#   otherwise           -> knee <= 120 deg (= the static joint range)
+# Breakpoints ordered from most negative so later (stricter) ones override.
+QDD_KNEE_MAX_STEPS_DEG = ((-45.0, 110.0), (-30.0, 100.0), (-15.0, 90.0), (0.0, 80.0))
+QDD_KNEE_MAX_FLOOR_DEG = 120.0
+_QDD_HIP_PITCH_JOINTS = ("l_hip_pitch", "r_hip_pitch")
+_QDD_KNEE_JOINTS = ("l_knee", "r_knee")
+
+
+def qdd_knee_max(hip_pitch: torch.Tensor) -> torch.Tensor:
+    """Vectorised robot/model.py knee_max: hip pitch [rad] -> knee upper limit [rad]."""
+    hp_deg = torch.rad2deg(hip_pitch)
+    k = torch.full_like(hp_deg, QDD_KNEE_MAX_FLOOR_DEG)
+    for thr, kmax in QDD_KNEE_MAX_STEPS_DEG:
+        k = torch.where(hp_deg > thr, torch.full_like(k, kmax), k)
+    from mjlab_microduck.robot.qdd_biped_constants import ANKLE_6010
+
+    if ANKLE_6010:  # QDD_ANKLE=GIM6010-8: the foot hangs 12 mm lower, fold the knee 10 deg less
+        k = k - 10.0
+    return torch.deg2rad(k)
+
+
+def _qdd_knee_excess(env: ManagerBasedRlEnv, asset: Entity, margin: float) -> torch.Tensor:
+    """Per-leg knee overshoot beyond knee_max(hip_pitch) - margin, [num_envs, 2], >= 0 (rad)."""
+    ids = getattr(env, "_qdd_knee_limit_ids", None)
+    if ids is None:
+        hip_ids, _ = asset.find_joints(_QDD_HIP_PITCH_JOINTS, preserve_order=True)
+        knee_ids, _ = asset.find_joints(_QDD_KNEE_JOINTS, preserve_order=True)
+        ids = (hip_ids, knee_ids)
+        env._qdd_knee_limit_ids = ids
+    hip_ids, knee_ids = ids
+    q = asset.data.joint_pos
+    limit = qdd_knee_max(q[:, hip_ids]) - margin
+    return torch.clamp(q[:, knee_ids] - limit, min=0.0)
+
+
+def qdd_knee_limit_cost(
+    env: ManagerBasedRlEnv,
+    margin: float = 0.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """mjlab-style COST (>= 0, use a NEGATIVE weight): summed knee overshoot [rad]
+    beyond the pose-dependent knee_max(hip_pitch) - margin, both legs."""
+    asset: Entity = env.scene[asset_cfg.name]
+    return torch.nan_to_num(_qdd_knee_excess(env, asset, margin).sum(dim=1), nan=0.0)
+
+
+def qdd_knee_limit_exceeded(
+    env: ManagerBasedRlEnv,
+    tolerance: float = 0.15,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Termination: a knee is more than ``tolerance`` rad past knee_max(hip_pitch)
+    (on hardware the parts would collide / the safety layer would trip)."""
+    asset: Entity = env.scene[asset_cfg.name]
+    return (_qdd_knee_excess(env, asset, 0.0) > tolerance).any(dim=1)
+
+
+# =============================================================================
+# QDD biped gait clock + human-like gait terms (Mjlab-Velocity-Flat-QddBiped)
+# =============================================================================
+# One scalar phase phi in [0, 1) per env, advanced by dt / period every policy
+# step while the twist command is "active" (|v_xy| + |w_z| > threshold) and
+# held otherwise (standing: clock paused, both feet scheduled down). The policy
+# sees [sin(2 pi phi), cos(2 pi phi)]; the real-robot controller runs the same
+# clock (see robot/qdd_biped/policy_io.json "gait_clock").
+#
+# Contact schedule (per leg, leg phase phi_L = phi, phi_R = phi + 0.5 mod 1):
+#   leg phase in [0, swing_fraction)  -> swing   (foot in the air)
+#   leg phase in [swing_fraction, 1)  -> stance
+# swing_fraction 0.4 -> alternating single support with two double-support
+# windows of (0.5 - 0.4) * period each. Mirror symmetry: phi -> phi + 0.5
+# swaps the legs, i.e. (sin, cos) -> (-sin, -cos).
+
+
+def qdd_gait_active(command: torch.Tensor, threshold: float) -> torch.Tensor:
+    """[B] bool: twist command large enough to walk (|v_xy| + |w_z| > threshold)."""
+    return (torch.norm(command[:, :2], dim=1) + torch.abs(command[:, 2])) > threshold
+
+
+class GaitClockCommand(CommandTerm):
+    """Gait phase clock. ``command`` = phase in [0, 1), shape [B, 1]."""
+
+    cfg: "GaitClockCommandCfg"
+
+    def __init__(self, cfg: "GaitClockCommandCfg", env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        self.phase = torch.zeros(self.num_envs, 1, device=self.device)
+        self.active = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        # Seconds since the clock paused (0 while walking). Not observed: only
+        # the stop-settling window of the rewards uses it.
+        self.stand_time = torch.full((self.num_envs,), 1.0e3, device=self.device)
+        self._dt = env.step_dt
+
+    @property
+    def command(self) -> torch.Tensor:
+        return self.phase
+
+    def _update_metrics(self) -> None:
+        pass
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        # Only called at episode reset (resampling_time_range is huge): random
+        # start phase so both legs learn to lead.
+        if self.cfg.random_initial_phase:
+            self.phase[env_ids, 0] = torch.rand(len(env_ids), device=self.device)
+        else:
+            self.phase[env_ids, 0] = 0.0
+        self.stand_time[env_ids] = 1.0e3  # spawned in the (square) default pose
+
+    def _update_command(self) -> None:
+        twist = self._env.command_manager.get_command(self.cfg.velocity_command_name)
+        self.active = qdd_gait_active(twist, self.cfg.active_threshold)
+        self.stand_time = torch.where(self.active, torch.zeros_like(self.stand_time), self.stand_time + self._dt)
+        step = self._dt / self.cfg.period_s
+        self.phase[:, 0] = torch.where(
+            self.active, torch.remainder(self.phase[:, 0] + step, 1.0), self.phase[:, 0]
+        )
+
+
+@_dataclass(kw_only=True)
+class GaitClockCommandCfg(CommandTermCfg):
+    resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)  # reset only
+    velocity_command_name: str = "twist"
+    period_s: float = 0.64
+    swing_fraction: float = 0.4
+    active_threshold: float = 0.05
+    random_initial_phase: bool = True
+
+    def build(self, env: ManagerBasedRlEnv) -> GaitClockCommand:
+        return GaitClockCommand(self, env)
+
+
+def _qdd_gait(env: ManagerBasedRlEnv, command_name: str) -> GaitClockCommand:
+    term = env.command_manager.get_term(command_name)
+    assert isinstance(term, GaitClockCommand)
+    return term
+
+
+def qdd_gait_schedule(env: ManagerBasedRlEnv, command_name: str = "gait"):
+    """(swing [B,2] bool, swing progress [B,2] in [0,1], active [B] bool), legs (l, r).
+
+    Inactive (standing) envs: no leg in swing."""
+    gait = _qdd_gait(env, command_name)
+    phi = gait.phase[:, 0]
+    leg_phase = torch.stack((phi, torch.remainder(phi + 0.5, 1.0)), dim=1)
+    sf = gait.cfg.swing_fraction
+    swing = (leg_phase < sf) & gait.active.unsqueeze(1)
+    progress = torch.clamp(leg_phase / sf, max=1.0)
+    return swing, progress, gait.active
+
+
+def gait_phase_obs(env: ManagerBasedRlEnv, command_name: str = "gait") -> torch.Tensor:
+    """[sin(2 pi phi), cos(2 pi phi)]."""
+    phi = _qdd_gait(env, command_name).phase
+    ang = 2.0 * math.pi * phi
+    return torch.cat((torch.sin(ang), torch.cos(ang)), dim=1)
+
+
+def gait_contact_schedule(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    command_name: str = "gait",
+    settle_s: float = 0.0,
+) -> torch.Tensor:
+    """REWARD in [0, 1]: fraction of feet whose ground contact matches the clock
+    (swing -> in the air, stance / standing -> on the ground).
+
+    For ``settle_s`` after the clock pauses (command -> 0) any contact pattern
+    counts as matched: the clock stops wherever the stride was (the controller
+    does the same), and squaring up the feet may need one settling step."""
+    from mjlab.sensor import ContactSensor
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    assert sensor.data.found is not None
+    contact = sensor.data.found > 0  # [B, 2] (l, r)
+    swing, _, active = qdd_gait_schedule(env, command_name)
+    match = (contact != swing).float()
+    if settle_s > 0.0:
+        settling = (~active) & (_qdd_gait(env, command_name).stand_time < settle_s)
+        match = torch.where(settling.unsqueeze(1), torch.ones_like(match), match)
+    return match.mean(dim=1)
+
+
+def qdd_sole_height(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg,
+    height_sensor_name: str | None = None,
+    height_offset: float = 0.0,
+) -> torch.Tensor:
+    """Sole height [B, F] of the foot sites in ``asset_cfg``: world z (flat
+    ground at z = 0), or, with ``height_sensor_name``, the clearance above the
+    terrain under each foot from a TerrainHeightSensor whose frames sit
+    ``height_offset`` above the soles (rough terrain: steps, slopes, bumps)."""
+    if height_sensor_name is not None:
+        return env.scene[height_sensor_name].data.heights - height_offset
+    asset: Entity = env.scene[asset_cfg.name]
+    return asset.data.site_pos_w[:, asset_cfg.site_ids, 2]
+
+
+def gait_foot_height_tracking(
+    env: ManagerBasedRlEnv,
+    swing_height: float,
+    std: float,
+    command_name: str = "gait",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    height_sensor_name: str | None = None,
+    height_offset: float = 0.0,
+) -> torch.Tensor:
+    """REWARD in [0, 1]: sole height tracks h_ref = swing_height *
+    sin(pi * swing_progress) in swing and 0 in stance. Sole height = foot site z
+    (flat ground), or the clearance above the terrain under the foot when
+    ``height_sensor_name`` names a TerrainHeightSensor on the foot sites (rough)."""
+    h = qdd_sole_height(env, asset_cfg, height_sensor_name, height_offset)  # [B, 2]
+    swing, progress, _ = qdd_gait_schedule(env, command_name)
+    h_ref = torch.where(swing, swing_height * torch.sin(math.pi * progress), torch.zeros_like(h))
+    err = torch.square(torch.clamp(h, min=0.0) - h_ref)
+    sw = swing.float()
+    env.extras["log"]["Metrics/swing_foot_height_mean"] = (h * sw).sum() / torch.clamp(sw.sum(), min=1.0)
+    return torch.nan_to_num(torch.exp(-err / std**2).mean(dim=1), nan=0.0)
+
+
+def gait_swing_clearance_deficit(
+    env: ManagerBasedRlEnv,
+    min_height: float,
+    command_name: str = "gait",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    height_sensor_name: str | None = None,
+    height_offset: float = 0.0,
+) -> torch.Tensor:
+    """COST (>= 0, m): how far each swing foot is BELOW the minimum clearance
+    profile min_height * sin(pi * swing_progress), summed over feet. One-sided
+    (a higher swing is free; gait_swing_height shapes the apex): stops the
+    shuffling gait (gait2 swung 0.6 cm on average for a 5 cm target), where the
+    Gaussian tracking kernel alone gives little gradient. Height as in
+    gait_foot_height_tracking (terrain clearance with ``height_sensor_name``)."""
+    h = qdd_sole_height(env, asset_cfg, height_sensor_name, height_offset)  # [B, 2]
+    swing, progress, _ = qdd_gait_schedule(env, command_name)
+    h_min = min_height * torch.sin(math.pi * progress)
+    deficit = torch.clamp(h_min - h, min=0.0) * swing.float()
+    return torch.nan_to_num(deficit.sum(dim=1), nan=0.0)
+
+
+def track_ang_vel_z_exp(
+    env: ManagerBasedRlEnv,
+    std: float,
+    command_name: str,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """REWARD in [0, 1]: exp(-(wz_cmd - wz)^2 / std^2), body-frame yaw rate only
+    (fine kernel next to mjlab's coarse track_angular_velocity: gait2 turned in
+    place at 0.70 rad/s for a 0.8 command)."""
+    asset: Entity = env.scene[asset_cfg.name]
+    command = env.command_manager.get_command(command_name)
+    err = torch.square(command[:, 2] - asset.data.root_link_ang_vel_b[:, 2])
+    return torch.nan_to_num(torch.exp(-err / std**2), nan=0.0)
+
+
+def stand_square_stance(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    offset_std: float,
+    hip_pitch_std: float,
+    load_std: float,
+    pose_std: float,
+    command_name: str = "gait",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    coarse_scale: float = 1.0,
+) -> torch.Tensor:
+    """REWARD in [0, 1], only while the gait clock is paused (command ~ 0):
+    mean of four Gaussian kernels for a square, settled stance
+      - fore-aft sole offset l - r along the heading x axis -> 0,
+      - left-right hip-pitch difference -> 0,
+      - equal load (left share of the total sole contact force -> 0.5; 0 if
+        neither foot is down),
+      - joint pose -> default (sum of squared deviations, rad^2).
+    Walking envs get 0. gait2 stopped wherever the stride was (hip pitch 0.18
+    rad apart), and a skill started from that stance yawed ~7 deg.
+
+    ``coarse_scale`` > 1 (gait4): the offset and hip-pitch kernels become the
+    mean of the fine kernel and a coarse one (std x coarse_scale). A typical
+    mid-stride stop (8 cm, 0.18 rad apart) is ~4 std of the fine kernels away,
+    where they have no gradient, so gait3 took up to 3.7 s to square up.
+    coarse_scale = 1 is the gait3 reward exactly."""
+    from mjlab.sensor import ContactSensor
+
+    asset: Entity = env.scene[asset_cfg.name]
+    sensor: ContactSensor = env.scene[sensor_name]
+    gait = _qdd_gait(env, command_name)
+    standing = (~gait.active).float()
+
+    p = asset.data.site_pos_w[:, asset_cfg.site_ids, :2]  # [B, 2(l,r), 2]
+    d = p[:, 0] - p[:, 1]
+    yaw = asset.data.heading_w
+    dx = torch.cos(yaw) * d[:, 0] + torch.sin(yaw) * d[:, 1]
+    def _k2(x: torch.Tensor, std: float) -> torch.Tensor:
+        x2 = torch.square(x)
+        return 0.5 * (torch.exp(-x2 / std**2) + torch.exp(-x2 / (coarse_scale * std) ** 2))
+
+    r_offset = _k2(dx, offset_std)
+
+    ids = getattr(env, "_qdd_hip_pitch_ids", None)
+    if ids is None:
+        ids, _ = asset.find_joints(_QDD_HIP_PITCH_JOINTS, preserve_order=True)
+        env._qdd_hip_pitch_ids = ids
+    q = asset.data.joint_pos
+    dhp = q[:, ids[0]] - q[:, ids[1]]
+    r_hip = _k2(dhp, hip_pitch_std)
+
+    assert sensor.data.force is not None
+    f = torch.norm(sensor.data.force, dim=-1)  # [B, 2]
+    total = f.sum(dim=1)
+    share = f[:, 0] / torch.clamp(total, min=1e-6)
+    r_load = torch.where(total > 1.0, torch.exp(-torch.square(share - 0.5) / load_std**2), torch.zeros_like(total))
+
+    dev = torch.sum(torch.square(q - asset.data.default_joint_pos), dim=1)
+    r_pose = torch.exp(-dev / pose_std**2)
+
+    r = (r_offset + r_hip + r_load + r_pose) / 4.0
+    env.extras["log"]["Metrics/stand_foot_offset_x"] = (dx.abs() * standing).sum() / torch.clamp(standing.sum(), min=1.0)
+    return torch.nan_to_num(r * standing, nan=0.0)
+
+
+@requires_model_fields("geom_solref")
+def geom_solref_timeconst(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor | None,
+    ranges: tuple[float, float],
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    shared_random: bool = True,
+) -> None:
+    """EVENT: contact softness DR. Samples the contact time constant solref[0]
+    [s] of the asset's geoms (uniform, absolute); the damping ratio solref[1]
+    is left as is. The QDD feet have geom priority 1 over the floor, so their
+    solref is the one MuJoCo uses for foot-floor contacts (no mixing).
+
+    MuJoCo's refsafe (on by default) clamps solref[0] to >= 2 x timestep, i.e.
+    to 10 ms at the 5 ms training step: values below that act as 10 ms."""
+    from mjlab.envs.mdp.dr._core import _randomize_model_field
+
+    _randomize_model_field(
+        env,
+        env_ids,
+        "geom_solref",
+        entity_type="geom",
+        ranges=ranges,
+        distribution="uniform",
+        operation="abs",
+        asset_cfg=asset_cfg,
+        axes=[0],
+        shared_random=shared_random,
+        default_axes=[0],
+        valid_axes=[0, 1],
+    )
+
+
+def feet_tilt_near_ground(
+
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    height_threshold: float = 0.02,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    height_sensor_name: str | None = None,
+    height_offset: float = 0.0,
+) -> torch.Tensor:
+    """COST (>= 0): sole tilt (|xy of gravity in the foot frame|^2) for feet in
+    contact or within ``height_threshold`` of the ground -> flat touchdown and
+    flat stance. Airborne feet higher up are free (toe-off / swing)."""
+    from mjlab.sensor import ContactSensor
+    import torch.nn.functional as F
+
+    asset: Entity = env.scene[asset_cfg.name]
+    sensor: ContactSensor = env.scene[sensor_name]
+    g = F.normalize(asset.data.gravity_vec_w, dim=-1)  # [B, 3]
+    quats = asset.data.site_quat_w[:, asset_cfg.site_ids, :]  # [B, 2, 4]
+    n = quats.shape[1]
+    proj = quat_apply_inverse(quats.reshape(-1, 4), g.repeat_interleave(n, dim=0)).reshape(-1, n, 3)
+    tilt = torch.sum(torch.square(proj[..., :2]), dim=-1)  # [B, 2]
+    h = qdd_sole_height(env, asset_cfg, height_sensor_name, height_offset)
+    assert sensor.data.found is not None
+    near = (sensor.data.found > 0) | (h < height_threshold)
+    return torch.nan_to_num((tilt * near.float()).sum(dim=1), nan=0.0)
+
+
+class feet_touchdown_velocity:
+    """COST (>= 0): squared downward sole velocity on the step before touchdown
+    (first contact), summed over feet -> soft, low-impact footfalls."""
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+        self.prev_vz = torch.zeros(env.num_envs, 2, device=env.device)
+        self.step_dt = env.step_dt
+
+    def __call__(
+        self,
+        env: ManagerBasedRlEnv,
+        sensor_name: str,
+        asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    ) -> torch.Tensor:
+        from mjlab.sensor import ContactSensor
+
+        asset: Entity = env.scene[asset_cfg.name]
+        sensor: ContactSensor = env.scene[sensor_name]
+        first = sensor.compute_first_contact(dt=self.step_dt).float()  # [B, 2]
+        vz_down = torch.clamp(-self.prev_vz, min=0.0)
+        cost = torch.sum(torch.square(vz_down) * first, dim=1)
+        self.prev_vz = asset.data.site_lin_vel_w[:, asset_cfg.site_ids, 2].clone()
+        return torch.nan_to_num(cost, nan=0.0)
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        if env_ids is None:
+            self.prev_vz.zero_()
+        else:
+            self.prev_vz[env_ids] = 0.0
+
+
+def feet_lateral_spacing(
+    env: ManagerBasedRlEnv,
+    min_spacing: float,
+    max_spacing: float,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """COST (>= 0, m): left-minus-right sole offset along the heading-frame y
+    axis outside [min_spacing, max_spacing] (no crossing, no wide straddle)."""
+    asset: Entity = env.scene[asset_cfg.name]
+    p = asset.data.site_pos_w[:, asset_cfg.site_ids, :2]  # [B, 2(l,r), 2]
+    d = p[:, 0] - p[:, 1]
+    yaw = asset.data.heading_w
+    dy = -torch.sin(yaw) * d[:, 0] + torch.cos(yaw) * d[:, 1]
+    cost = torch.clamp(min_spacing - dy, min=0.0) + torch.clamp(dy - max_spacing, min=0.0)
+    return torch.nan_to_num(cost, nan=0.0)
+
+
+def joint_deviation_l2(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """COST (>= 0): sum of squared deviations from the default pose for the
+    selected joints (rad^2)."""
+    asset: Entity = env.scene[asset_cfg.name]
+    q = asset.data.joint_pos[:, asset_cfg.joint_ids]
+    q0 = asset.data.default_joint_pos[:, asset_cfg.joint_ids]
+    return torch.nan_to_num(torch.sum(torch.square(q - q0), dim=1), nan=0.0)
+
+
+# --- Scripted twist command (play / video) ------------------------------------
+# Play-mode videos with random commands (and DR) make a good policy look bad and
+# are hard to read. This command follows a fixed, time-based schedule instead:
+# segment i = (t_start_s, vx, vy, wz) holds from t_start_s until the next start,
+# timed by the env's episode clock, looping every `schedule_period_s`. An empty
+# schedule = plain VelocityCommandCommandOnly (random resampling).
+
+
+class ScheduledVelocityCommand(VelocityCommandCommandOnly):
+    cfg: "ScheduledVelocityCommandCfg"
+
+    def __init__(self, cfg: "ScheduledVelocityCommandCfg", env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        if cfg.schedule:
+            starts = [float(s[0]) for s in cfg.schedule]
+            assert starts[0] == 0.0 and starts == sorted(starts), "schedule must start at 0, ascending"
+            assert cfg.schedule_period_s > starts[-1]
+        self._sched_t = torch.tensor([float(s[0]) for s in cfg.schedule], device=self.device)
+        self._sched_v = torch.tensor([[float(x) for x in s[1:4]] for s in cfg.schedule], device=self.device).reshape(-1, 3)
+
+    def scheduled(self, t: torch.Tensor) -> torch.Tensor:
+        """[B, 3] command at episode times t [B] (s)."""
+        tt = torch.remainder(t, self.cfg.schedule_period_s)
+        idx = torch.searchsorted(self._sched_t, tt.contiguous(), right=True) - 1
+        return self._sched_v[idx.clamp(min=0)]
+
+    def _apply_schedule(self, env_ids: torch.Tensor | None = None) -> None:
+        t = self._env.episode_length_buf.float() * self._env.step_dt
+        cmd = self.scheduled(t)
+        if env_ids is None:
+            self.vel_command_b[:] = cmd
+            self.vel_command_w[:] = cmd
+            self.is_standing_env[:] = False
+        else:
+            self.vel_command_b[env_ids] = cmd[env_ids]
+            self.vel_command_w[env_ids] = cmd[env_ids]
+            self.is_standing_env[env_ids] = False
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        if not self.cfg.schedule:
+            return super()._resample_command(env_ids)
+        self._apply_schedule(env_ids)
+
+    def _update_command(self) -> None:
+        if not self.cfg.schedule:
+            return super()._update_command()
+        self._apply_schedule()
+
+
+@_dataclass(kw_only=True)
+class ScheduledVelocityCommandCfg(VelocityCommandCommandOnlyCfg):
+    # ((t_start_s, vx, vy, wz), ...), first t_start_s = 0. Empty = random commands.
+    schedule: tuple = ()
+    # Loop length (s); must exceed the last segment start.
+    schedule_period_s: float = 1.0e9
+
+    def build(self, env: ManagerBasedRlEnv) -> "ScheduledVelocityCommand":
+        return ScheduledVelocityCommand(self, env)
+
+
+def track_lin_vel_xy_exp(
+    env: ManagerBasedRlEnv,
+    std: float,
+    command_name: str,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """REWARD in [0, 1]: exp(-|v_cmd_xy - v_xy|^2 / std^2), body-frame xy only.
+
+    mjlab's track_linear_velocity also counts the vertical velocity, which a
+    tight kernel would turn into a penalty on the natural torso bob of a
+    stepping gait; this one only looks at the planar velocity."""
+    asset: Entity = env.scene[asset_cfg.name]
+    command = env.command_manager.get_command(command_name)
+    err = torch.sum(torch.square(command[:, :2] - asset.data.root_link_lin_vel_b[:, :2]), dim=1)
+    return torch.nan_to_num(torch.exp(-err / std**2), nan=0.0)
+
+
+# =============================================================================
+# QDD biped get-up (Mjlab-Getup-QddBiped, tasks/qdd_biped_getup_env_cfg.py)
+# =============================================================================
+
+
+class reset_from_getup_states:
+    """RESET event: start lying on the floor in a resting pose from the fallen-
+    state library (scripts/qdd_getup_states.py: falls the real controller
+    produces, simulated to rest in plain MuJoCo), with a random yaw, at the env
+    origin, at rest (or, for "path" states, with their stored velocities).
+    ``standing_prob`` of the resets start standing in the
+    default pose instead (the policy must also just keep standing, and a
+    hand-over to walking starts from there). ``kind_probs`` is the share of
+    each library kind among the lying starts; None = as stored.
+
+    Reverse curricula (``frontiers`` = {kind: {"start": .., "band": ..}}): a
+    kind listed there is drawn only up to its frontier along its level (path:
+    library ``remain_s``, the demo seconds left until standing; bridge_*:
+    ``alpha``, 0 = the demo start .. 1 = a real fall), half of the draws from
+    the band (frontier - band, frontier]. The curriculum term
+    getup_path_frontier moves a frontier on each time its band starts end the
+    episode standing often enough."""
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        path = cfg.params["states_path"]
+        data = np.load(path)
+        names = [str(n) for n in data["joint_names"]]
+        asset: Entity = env.scene[cfg.params.get("asset_cfg", _DEFAULT_ASSET_CFG).name]
+        # library joint order -> entity joint order
+        order = [names.index(n) for n in asset.joint_names]
+        dev = env.device
+        self.root_z = torch.tensor(data["root_z"], dtype=torch.float32, device=dev)
+        self.root_quat = torch.tensor(data["root_quat"], dtype=torch.float32, device=dev)
+        self.joint_pos = torch.tensor(data["joint_pos"][:, order], dtype=torch.float32, device=dev)
+        self.kind = torch.tensor(data["kind"], dtype=torch.long, device=dev)
+        n = len(data["root_z"])
+        rv = data["root_vel"] if "root_vel" in data.files else np.zeros((n, 6), np.float32)
+        jv = data["joint_vel"][:, order] if "joint_vel" in data.files else np.zeros((n, len(order)), np.float32)
+        self.root_vel = torch.tensor(rv, dtype=torch.float32, device=dev)  # world frame (lin, ang)
+        self.joint_vel = torch.tensor(jv, dtype=torch.float32, device=dev)
+        self.kinds = [str(k) for k in data["kinds"]]
+        self.n = self.root_z.shape[0]
+        rs = data["remain_s"] if "remain_s" in data.files else np.full(n, -1.0, np.float32)
+        al = data["alpha"] if "alpha" in data.files else np.full(n, -1.0, np.float32)
+        df = data["demo_frame"] if "demo_frame" in data.files else np.full(n, -1, np.int32)
+        self.demo_frame = torch.tensor(df, dtype=torch.long, device=dev)  # path: demo npz row
+        self.alpha = torch.tensor(al, dtype=torch.float32, device=dev)  # bridge_*: 0 demo start .. 1 real fall
+        self.remain_s = torch.tensor(rs, dtype=torch.float32, device=dev)
+        # curriculum level per state: path = remain_s, bridge_* = alpha
+        self.level = torch.where(
+            torch.tensor(al, device=dev) >= 0, torch.tensor(al, dtype=torch.float32, device=dev), self.remain_s
+        )
+        self.is_path = self.kind == self.kinds.index("path") if "path" in self.kinds else torch.zeros_like(self.kind, dtype=torch.bool)
+        # face of each state: True = prone (body x axis pointing down)
+        w, x, y, z = self.root_quat.unbind(-1)
+        self.prone = 2 * (x * z - w * y) < 0
+        # reverse curricula: kind -> frontier / band / max level
+        fr = dict(cfg.params.get("frontiers") or {})
+        if cfg.params.get("path_frontier_s") is not None:
+            fr.setdefault("path", {"start": cfg.params["path_frontier_s"], "band": cfg.params.get("path_band_s", 0.5)})
+        self.frontier: dict[str, float] = {}
+        self.band: dict[str, float] = {}
+        self.max_level: dict[str, float] = {}
+        for k, v in fr.items():
+            if k not in self.kinds or not (self.kind == self.kinds.index(k)).any():
+                continue
+            self.frontier[k] = float(v["start"])
+            self.band[k] = float(v.get("band", 0.5))
+            self.max_level[k] = float(self.level[self.kind == self.kinds.index(k)].max())
+        # last sampled library index per env (-1 = standing start); for metrics/tests
+        self.index = torch.full((env.num_envs,), -1, dtype=torch.long, device=dev)
+        # this episode started in a frontier band: that kind's index, else -1
+        self.in_band = torch.full((env.num_envs,), -1, dtype=torch.long, device=dev)
+
+    @property
+    def frontier_s(self) -> float | None:  # the path frontier (round 4 name)
+        return self.frontier.get("path")
+
+    @frontier_s.setter
+    def frontier_s(self, v: float) -> None:
+        self.frontier["path"] = float(v)
+
+    def _band(self, k: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """(eligible, band) masks over the library for kind k's frontier."""
+        sel = self.kind == self.kinds.index(k)
+        f = self.frontier[k]
+        if f >= self.max_level[k]:
+            elig = sel.clone()
+            f = self.max_level[k]
+        else:
+            elig = sel & (self.level <= f)
+        band = elig & (self.level > f - self.band[k])
+        return elig, band
+
+    def _sample(self, num: int, kind_probs, device, supine_only: bool = False) -> torch.Tensor:
+        if kind_probs is None and not supine_only:
+            return torch.randint(0, self.n, (num,), device=device)
+        if kind_probs is None:
+            kind_probs = {k: 1.0 / len(self.kinds) for k in self.kinds}
+        w = torch.zeros(self.n, device=device)
+        for k, p in kind_probs.items():
+            if k not in self.kinds:
+                continue
+            sel = self.kind == self.kinds.index(k)
+            if k in self.frontier:
+                elig, band = self._band(k)
+                wp = elig.float() / elig.sum().clamp(min=1)
+                if band.any():
+                    wp = 0.5 * wp + 0.5 * band.float() / band.sum()
+                w += float(p) * wp
+            elif sel.any():
+                if supine_only:
+                    sel = sel & ~(self.prone & ~self.is_path)
+                    if not sel.any():
+                        continue
+                w[sel] = float(p) / sel.sum()
+        if supine_only:  # lying on the front: not this task's (path states may lean forward)
+            w = torch.where(self.prone & ~self.is_path, 0.0, w)
+        return torch.multinomial(w, num, replacement=True)
+
+    def __call__(
+        self,
+        env: ManagerBasedRlEnv,
+        env_ids: torch.Tensor | None,
+        states_path: str,
+        standing_prob: float = 0.1,
+        kind_probs: dict | None = None,
+        fixed_order: bool = False,
+        z_lift: float = 0.003,
+        frontiers: dict | None = None,  # read once at init (then moved by getup_path_frontier)
+        path_frontier_s: float | None = None,  # round-4 form of frontiers={"path": ...}
+        path_band_s: float = 0.5,
+        supine_only: bool = False,  # no lying-on-the-front starts (the supine get-up task)
+        asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    ) -> None:
+        if env_ids is None:
+            env_ids = torch.arange(env.num_envs, device=env.device)
+        env_ids = env_ids.to(env.device, dtype=torch.long)
+        num = len(env_ids)
+        if num == 0:
+            return
+        asset: Entity = env.scene[asset_cfg.name]
+        dev = env.device
+        if fixed_order:  # play / video: env i always gets state i (no standing starts)
+            idx = env_ids % self.n
+            standing = torch.zeros(num, dtype=torch.bool, device=dev)
+        else:
+            idx = self._sample(num, kind_probs, dev, supine_only)
+            standing = torch.rand(num, device=dev) < standing_prob
+        self.index[env_ids] = torch.where(standing, -1, idx)
+        in_band = torch.full((num,), -1, dtype=torch.long, device=dev)
+        for k in self.frontier:
+            _, band = self._band(k)
+            in_band = torch.where(band[idx], self.kinds.index(k), in_band)
+        self.in_band[env_ids] = torch.where(standing, -1, in_band)
+
+        yaw = (torch.rand(num, device=dev) * 2 - 1) * math.pi
+        q_yaw = torch.stack(
+            [torch.cos(yaw / 2), torch.zeros_like(yaw), torch.zeros_like(yaw), torch.sin(yaw / 2)], dim=1
+        )
+        quat = _quat_mul_wxyz(q_yaw, self.root_quat[idx])
+        z = self.root_z[idx] + z_lift
+        joint_pos = self.joint_pos[idx].clone()
+
+        # library velocities (path states), rotated by the same yaw
+        cy, sy = torch.cos(yaw), torch.sin(yaw)
+        def _rot(v):
+            return torch.stack([cy * v[:, 0] - sy * v[:, 1], sy * v[:, 0] + cy * v[:, 1], v[:, 2]], dim=1)
+        lin = _rot(self.root_vel[idx, :3])
+        ang = _rot(self.root_vel[idx, 3:])
+        joint_vel = self.joint_vel[idx].clone()
+
+        default_q = asset.data.default_joint_pos[env_ids]
+        stand_z = asset.data.default_root_state[env_ids, 2]
+        quat = torch.where(standing.unsqueeze(1), q_yaw, quat)
+        z = torch.where(standing, stand_z, z)
+        joint_pos = torch.where(standing.unsqueeze(1), default_q, joint_pos)
+
+        root = torch.zeros(num, 13, device=dev)
+        root[:, :3] = env.scene.env_origins[env_ids]
+        root[:, 2] += z
+        root[:, 3:7] = quat
+        st = standing.unsqueeze(1)
+        root[:, 7:10] = torch.where(st, 0.0, lin)
+        root[:, 10:13] = torch.where(st, 0.0, ang)
+        joint_vel = torch.where(st, 0.0, joint_vel)
+        asset.write_root_state_to_sim(root, env_ids=env_ids)
+        asset.write_joint_state_to_sim(joint_pos, joint_vel, env_ids=env_ids)
+
+
+def _quat_mul_wxyz(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    w1, x1, y1, z1 = a.unbind(-1)
+    w2, x2, y2, z2 = b.unbind(-1)
+    return torch.stack(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ],
+        dim=-1,
+    )
+
+
+def qdd_torso_up(env: ManagerBasedRlEnv, asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG) -> torch.Tensor:
+    """cos(tilt) of the torso: 1 upright, 0 on its side / front / back, -1 upside down."""
+    asset: Entity = env.scene[asset_cfg.name]
+    return -asset.data.projected_gravity_b[:, 2]
+
+
+def qdd_root_height(env: ManagerBasedRlEnv, asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG) -> torch.Tensor:
+    """Torso origin height above the env origin (flat floor) [B]."""
+    asset: Entity = env.scene[asset_cfg.name]
+    return asset.data.root_link_pos_w[:, 2] - env.scene.env_origins[:, 2]
+
+
+def qdd_root_height_obs(env: ManagerBasedRlEnv, asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG) -> torch.Tensor:
+    """CRITIC obs [B, 1]: torso origin height above the floor (privileged)."""
+    return torch.nan_to_num(qdd_root_height(env, asset_cfg).unsqueeze(1), nan=0.0)
+
+
+def _getup_standing_score(
+    env: ManagerBasedRlEnv, stand_z: float, up_scale: float, z_std: float, sensor_name: str
+) -> torch.Tensor:
+    from mjlab.sensor import ContactSensor
+
+    up = qdd_torso_up(env)
+    up_g = torch.exp(-torch.clamp(1.0 - up, min=0.0) / up_scale)
+    z = qdd_root_height(env)
+    z_g = torch.exp(-torch.square((z - stand_z) / z_std))
+    sensor: ContactSensor = env.scene[sensor_name]
+    assert sensor.data.found is not None
+    feet = (sensor.data.found > 0).float().mean(dim=1)
+    return up_g * z_g * (0.5 + 0.5 * feet)
+
+
+def getup_standing(
+    env: ManagerBasedRlEnv,
+    stand_z: float,
+    sensor_name: str,
+    up_scale: float = 0.05,
+    z_std: float = 0.06,
+) -> torch.Tensor:
+    """REWARD in [0, 1]: standing = upright (exp(-(1 - cos tilt) / up_scale):
+    10 deg -> 0.74, 20 deg -> 0.30) x torso height near the standing height
+    (Gaussian, z_std) x feet down (0.5 + 0.5 x share of soles in contact). A
+    product: lying, kneeling or a tilted crouch each collapse it."""
+    r = _getup_standing_score(env, stand_z, up_scale, z_std, sensor_name)
+    env.extras["log"]["Metrics/getup_standing"] = r.mean()
+    stood = (r > 0.5).float()
+    env.extras["log"]["Metrics/getup_stood_frac"] = stood.mean()
+    _log_stood_by_start_kind(env, stood)
+    return torch.nan_to_num(r, nan=0.0)
+
+
+def _log_stood_by_start_kind(env: ManagerBasedRlEnv, stood: torch.Tensor) -> None:
+    """Metrics/getup_stood_frac_<kind>: the share standing among the envs that
+    started from that library kind ("standing" = standing starts), to see which
+    starts the policy can get up from."""
+    try:
+        term = env.event_manager.get_term_cfg("reset_getup").func
+    except (KeyError, ValueError, AttributeError):
+        return
+    if not isinstance(term, reset_from_getup_states):
+        return
+    kind = torch.where(term.index < 0, -1, term.kind[term.index.clamp(min=0)])
+    for i, name in [(-1, "standing")] + list(enumerate(term.kinds)):
+        sel = kind == i
+        if sel.any():
+            env.extras["log"][f"Metrics/getup_stood_frac_{name}"] = stood[sel].mean()
+
+
+class getup_path_frontier:
+    """CURRICULUM (reverse curricula of reset_getup): at each reset, looks at
+    the envs ending an episode (before they are reset) and, per curriculum kind
+    (path, bridge_*), counts the ones that had started in its frontier band and
+    END it standing (getup_standing score > 0.5). Every ``window`` such
+    episodes of a kind, if at least ``promote_at`` of them stood, its frontier
+    moves on by ``steps[kind]`` (``step_s`` for path). Also keeps an EMA of the
+    end-of-episode standing share per start kind, and for the real falls
+    (push / stride / drop) per face (prone / supine): the goal. Returns them
+    for logging (Curriculum/<term>/...)."""
+
+    def __init__(self, cfg: "CurriculumTermCfg", env: ManagerBasedRlEnv):
+        self.cnt: dict[str, list[int]] = {}
+        self.last_rate: dict[str, float] = {}
+        self.ema: dict[str, float] = {}
+
+    # round-4 names (tests)
+    @property
+    def n(self) -> int:
+        return self.cnt.get("path", [0, 0])[0]
+
+    @n.setter
+    def n(self, v: int) -> None:
+        self.cnt.setdefault("path", [0, 0])[0] = v
+
+    @property
+    def ok(self) -> int:
+        return self.cnt.get("path", [0, 0])[1]
+
+    @ok.setter
+    def ok(self, v: int) -> None:
+        self.cnt.setdefault("path", [0, 0])[1] = v
+
+    def _ema(self, name: str, x: torch.Tensor, ema: float) -> None:
+        r = float(x.float().mean())
+        a = 1.0 - (1.0 - ema) ** int(x.numel())
+        self.ema[name] = r if name not in self.ema else (1 - a) * self.ema[name] + a * r
+
+    def __call__(
+        self,
+        env: ManagerBasedRlEnv,
+        env_ids: torch.Tensor | slice,
+        stand_z: float,
+        sensor_name: str,
+        step_s: float = 0.5,
+        steps: dict | None = None,
+        promote_at: float = 0.5,
+        window: int = 256,
+        ema: float = 0.02,
+        event_name: str = "reset_getup",
+    ) -> dict[str, float]:
+        term = env.event_manager.get_term_cfg(event_name).func
+        assert isinstance(term, reset_from_getup_states)
+        steps = {"path": step_s, **(steps or {})}
+        if isinstance(env_ids, slice):
+            env_ids = torch.arange(env.num_envs, device=env.device)[env_ids]
+        ran = env.episode_length_buf[env_ids] > 0  # skip the reset at startup
+        ids = env_ids[ran]
+        if len(ids) > 0:
+            stood = _getup_standing_score(env, stand_z, 0.05, 0.06, sensor_name)[ids] > 0.5
+            band = term.in_band[ids]
+            for k in term.frontier:
+                c = self.cnt.setdefault(k, [0, 0])
+                b = band == term.kinds.index(k)
+                c[0] += int(b.sum())
+                c[1] += int((b & stood).sum())
+                if c[0] >= window:
+                    self.last_rate[k] = c[1] / c[0]
+                    if self.last_rate[k] >= promote_at:
+                        term.frontier[k] = min(term.frontier[k] + steps.get(k, 0.1), term.max_level[k] + steps.get(k, 0.1))
+                    c[0] = c[1] = 0
+            idx = term.index[ids]
+            kind = torch.where(idx < 0, -1, term.kind[idx.clamp(min=0)])
+            for i, name in [(-1, "standing")] + list(enumerate(term.kinds)):
+                sel = kind == i
+                if sel.any():
+                    self._ema(name, stood[sel], ema)
+            fall = torch.zeros_like(stood)
+            for k in ("push", "stride", "drop"):
+                if k in term.kinds:
+                    fall |= kind == term.kinds.index(k)
+            prone = term.prone[idx.clamp(min=0)]
+            for face, m in (("prone", fall & prone), ("supine", fall & ~prone)):
+                if m.any():
+                    self._ema(f"fall_{face}", stood[m], ema)
+        out: dict[str, float] = {}
+        for k, f in term.frontier.items():
+            key = "frontier_s" if k == "path" else f"frontier_{k}"
+            out[key] = float(f)
+            out["band_stood" if k == "path" else f"band_stood_{k}"] = self.last_rate.get(k, 0.0)
+        out.update({f"end_stood_{k}": v for k, v in self.ema.items()})
+        return out
+
+
+class getup_demo_tracking:
+    """REWARD in [0, 1]: follow the get-up found by the keyframe search
+    (getup_demo_traj.npz) in time from the start of the episode: joint
+    positions (Gaussian on the summed squared error, ``std_q``) x torso
+    gravity direction (``std_g``), the better of the demo and its mirror
+    image (either leg may lead). The reference per start (reset_getup's
+    library index): a path state follows its demo from its own frame; a
+    lying start (bridges, real falls) follows the prone get-up if it lies on
+    its front, else the supine roll followed by the prone get-up, from the
+    first frame. Pays nothing once the reference has ended, and for standing /
+    crouch starts. It gives the start of the get-up (0.6 s of flipping over
+    that raise neither height nor uprightness, so getup_progress pays nothing
+    for them) a signal: getup4/5 stood from states already moving along the
+    demo, never from lying still. ``prep_s``: a lying start begins following
+    after alpha x prep_s (real falls: alpha 1), the time the robust demos take
+    to bring the joints of a real fall to their prep pose."""
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+        from mjlab_microduck.robot import qdd_biped_constants as rc
+
+        dev = env.device
+        asset: Entity = env.scene[cfg.params.get("asset_cfg", _DEFAULT_ASSET_CFG).name]
+        dd = np.load(cfg.params.get("demo_path", str(rc.QDD_GETUP_DEMO_NPZ)))
+        Q, demo = dd["qpos"].astype(np.float64), dd["demo"]
+        # demo qpos joint order: its joint_names (arms demo), else the legs
+        names = [str(n) for n in dd["joint_names"]] if "joint_names" in dd.files else list(rc.QDD_JOINT_NAMES)
+        order = [names.index(n) for n in asset.joint_names]
+        w, x, y, z = Q[:, 3:7].T
+        # torso gravity direction in the body frame: -(third row of R)
+        g = -np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], axis=1)
+        feat = np.concatenate([Q[:, 7:][:, order], g], axis=1)
+        f0, f1 = np.flatnonzero(demo == 0), np.flatnonzero(demo == 1)
+        refs = [feat[f0], np.concatenate([feat[f1], feat[f0]])]
+        T = max(max(len(r) for r in refs), 1)
+        R = np.zeros((2, T, feat.shape[1]), np.float32)
+        for i, r in enumerate(refs):
+            R[i, : len(r)] = r
+        self.ref = torch.tensor(R, device=dev)
+        self.length = torch.tensor([len(r) for r in refs], device=dev)
+        # mirror (y -> -y): legs swapped, hip yaw / roll negated, gravity y negated
+        en = list(asset.joint_names)
+        perm, sign = [], []
+        for n in en:
+            other = ("r_" + n[2:]) if n.startswith("l_") else ("l_" + n[2:])
+            perm.append(en.index(other))
+            sign.append(-1.0 if n.endswith(("hip_yaw", "hip_roll")) else 1.0)
+        self.perm = torch.tensor(perm + [len(en), len(en) + 1, len(en) + 2], device=dev)
+        self.sign = torch.tensor(sign + [1.0, -1.0, 1.0], device=dev)
+        self.nj = len(en)
+        # per library state: reference (0 prone, 1 supine, -1 none) and start frame
+        term = env.event_manager.get_term_cfg(cfg.params.get("event_name", "reset_getup")).func
+        assert isinstance(term, reset_from_getup_states)
+        kinds = term.kinds
+        rid = torch.where(term.prone, 0, 1)
+        off = torch.zeros_like(rid)
+        none = torch.zeros_like(term.prone)
+        for k in ("crouch",):
+            if k in kinds:
+                none |= term.kind == kinds.index(k)
+        p = term.demo_frame >= 0
+        if p.any():
+            demo_t = torch.tensor(demo, device=dev, dtype=torch.long)
+            fr = term.demo_frame.clamp(min=0)
+            d = demo_t[fr]
+            # the arms demo has a supine get-up only (demo 1, ends standing; no demo 0)
+            start = torch.tensor([int(f0[0]) if len(f0) else 0, int(f1[0]) if len(f1) else 0], device=dev)
+            rid = torch.where(p, d, rid)
+            off = torch.where(p, fr - start[d.clamp(0, 1)], off)
+        # getup9: the robust demos start in a prep pose that a real fall reaches
+        # by ramping its joints there (1 s at demo speed; a bridge state alpha of
+        # the way to the fall needs alpha of that). Start following the demo
+        # after that time instead of from the first step.
+        prep = int(round(cfg.params.get("prep_s", 0.0) / env.step_dt))
+        if prep > 0:
+            lying = (~p) & (~none)
+            alpha = torch.where(term.alpha >= 0, term.alpha, torch.ones_like(term.alpha))
+            off = torch.where(lying, -(alpha * prep).round().long(), off)
+        self.state_ref = torch.where(none, -1, rid)
+        self.state_off = off
+        self.term = term
+
+    def __call__(
+        self,
+        env: ManagerBasedRlEnv,
+        std_q: float = 1.0,
+        std_g: float = 0.5,
+        demo_path: str | None = None,
+        event_name: str = "reset_getup",
+        prep_s: float = 0.0,
+        asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    ) -> torch.Tensor:
+        asset: Entity = env.scene[asset_cfg.name]
+        idx = self.term.index
+        valid = idx >= 0
+        i = idx.clamp(min=0)
+        rid = torch.where(valid, self.state_ref[i], -1)
+        t = self.state_off[i] + env.episode_length_buf - 1
+        active = (rid >= 0) & (t >= 0) & (t < self.length[rid.clamp(min=0)])
+        ref = self.ref[rid.clamp(min=0), t.clamp(min=0, max=self.ref.shape[1] - 1)]
+        ref_m = ref[:, self.perm] * self.sign
+        cur = torch.cat([asset.data.joint_pos, asset.data.projected_gravity_b], dim=1)
+
+        def score(r):
+            eq = torch.sum(torch.square(cur[:, : self.nj] - r[:, : self.nj]), dim=1)
+            eg = torch.sum(torch.square(cur[:, self.nj :] - r[:, self.nj :]), dim=1)
+            return torch.exp(-eq / std_q**2) * torch.exp(-eg / std_g**2)
+
+        r = torch.maximum(score(ref), score(ref_m)) * active.float()
+        env.extras.setdefault("log", {})["Metrics/getup_demo_tracking"] = r.sum() / active.float().sum().clamp(min=1)
+        return torch.nan_to_num(r, nan=0.0)
+
+
+def getup_stand_still(
+    env: ManagerBasedRlEnv,
+    stand_z: float,
+    sensor_name: str,
+    lin_std: float = 0.1,
+    ang_std: float = 0.5,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """REWARD in [0, 1]: once standing (getup_standing > 0.5), a still torso
+    (Gaussians on |v_xy| and |omega|). Zero while not standing (never pays for a
+    bad state)."""
+    asset: Entity = env.scene[asset_cfg.name]
+    stood = _getup_standing_score(env, stand_z, 0.05, 0.06, sensor_name) > 0.5
+    v = torch.sum(torch.square(asset.data.root_link_lin_vel_w[:, :2]), dim=1)
+    w = torch.sum(torch.square(asset.data.root_link_ang_vel_b), dim=1)
+    r = torch.exp(-v / lin_std**2) * torch.exp(-w / ang_std**2)
+    return torch.nan_to_num(r * stood.float(), nan=0.0)
+
+
+def getup_stand_pose(
+    env: ManagerBasedRlEnv,
+    stand_z: float,
+    sensor_name: str,
+    std: float = 0.25,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """REWARD in [0, 1]: once standing, the joints near the default (walking
+    start) pose: exp(-sum (q - q0)^2 / std^2). The hand-over to the walking
+    policy starts from there."""
+    asset: Entity = env.scene[asset_cfg.name]
+    stood = _getup_standing_score(env, stand_z, 0.05, 0.06, sensor_name) > 0.5
+    err = torch.sum(torch.square(asset.data.joint_pos - asset.data.default_joint_pos), dim=1)
+    return torch.nan_to_num(torch.exp(-err / std**2) * stood.float(), nan=0.0)
+
+
+class getup_progress:
+    """REWARD (potential-based shaping): Phi(t) - Phi(t-1) with Phi = uprightness
+    ((1 + cos tilt) / 2) + torso height (0 at ``z_low``, 1 at ``stand_z``).
+    Rising pays, holding pays nothing, falling back costs what rising paid:
+    unfarmable, and it gives the long get-up a gradient from the first move.
+    The first step after a reset pays 0."""
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+        self.prev = torch.zeros(env.num_envs, device=env.device)
+        self.fresh = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        if env_ids is None:
+            env_ids = slice(None)
+        self.fresh[env_ids] = True
+
+    def __call__(
+        self, env: ManagerBasedRlEnv, stand_z: float, z_low: float = 0.05, height_weight: float = 1.0
+    ) -> torch.Tensor:
+        up = (1.0 + qdd_torso_up(env)) / 2.0
+        h = torch.clamp((qdd_root_height(env) - z_low) / (stand_z - z_low), 0.0, 1.0)
+        phi = torch.nan_to_num(up + height_weight * h, nan=0.0)
+        r = torch.where(self.fresh, torch.zeros_like(phi), phi - self.prev)
+        self.prev = phi
+        self.fresh[:] = False
+        return r
+
+
+def torso_ang_vel_excess(
+    env: ManagerBasedRlEnv, limit: float, asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG
+) -> torch.Tensor:
+    """COST (>= 0): (|omega| - limit)^2 of the torso above ``limit`` rad/s: no
+    flinging / tumbling (the IMU gyro range and the hardware take the rest)."""
+    asset: Entity = env.scene[asset_cfg.name]
+    w = torch.linalg.norm(asset.data.root_link_ang_vel_b, dim=1)
+    return torch.nan_to_num(torch.square(torch.clamp(w - limit, min=0.0)), nan=0.0)
+
+
+def body_impact_cost(env: ManagerBasedRlEnv, sensor_name: str, threshold: float) -> torch.Tensor:
+    """COST (>= 0): sum over the non-sole parts touching the floor of
+    (|F| - threshold) / threshold, peak over the substeps of this policy step
+    (needs a ContactSensor with fields ("found", "force"), reduce "netforce",
+    history_length = decimation). Slamming the torso / knees down to get up
+    costs; lying, kneeling and pushing with them does not."""
+    from mjlab.sensor import ContactSensor
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    f = sensor.data.force_history if sensor.data.force_history is not None else sensor.data.force.unsqueeze(2)
+    mag = torch.linalg.norm(f, dim=-1).amax(dim=2)  # [B, N]
+    cost = torch.clamp(mag - threshold, min=0.0) / threshold
+    env.extras["log"]["Metrics/body_impact_peak_n"] = torch.nan_to_num(mag.amax(dim=1), nan=0.0).mean()
+    return torch.nan_to_num(cost.sum(dim=1), nan=0.0)
+
+
+# =============================================================================
+# QDD biped rough terrain: terrain curriculum for a slow robot
+# =============================================================================
+# mjlab's terrain_levels_vel moves a robot up when it ends an episode more than
+# half a patch (2.5 m) from its start, down when it walked less than half of
+# |final command| x episode length. The QDD biped walks at most 0.5 m/s with a
+# command resampled every 3-8 s (turns, sidesteps, backwards, standing), so it
+# rarely ends 2.5 m away even on flat ground: run rough1 ended with the FLAT
+# column at mean level 0.46 and stairs at 0.37 (demoted almost every reset).
+# Here the level follows what the curriculum is meant to measure: did the robot
+# walk the whole episode on that terrain, tracking its command, without falling?
+
+
+def qdd_terrain_levels_survival(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    command_name: str = "twist",
+    max_err_xy: float = 0.2,
+    min_episode_frac: float = 0.95,
+    max_err_xy_by_type: dict | None = None,
+) -> dict[str, torch.Tensor]:
+    """CURRICULUM: per reset env, one row up if it ran (nearly) the whole episode
+    without a failure termination and its mean xy velocity error was below
+    ``max_err_xy`` m/s (``max_err_xy_by_type[<sub-terrain name>]`` for the
+    columns listed there); one row down if a failure termination (fall, ground
+    contact, ...) ended it. Logs the mean / max level and the mean level per
+    terrain type, like terrain_levels_vel."""
+    terrain = env.scene.terrain
+    assert terrain is not None
+    gen = terrain.cfg.terrain_generator
+    assert gen is not None
+    if len(env_ids) > 0:
+        failed = env.termination_manager.terminated[env_ids]
+        steps = env.episode_length_buf[env_ids].float().clamp(min=1.0)
+        full = steps >= min_episode_frac * env.max_episode_length
+        term = env.command_manager.get_term(command_name)
+        # error_vel_xy accumulates |err| / (max resampling time / step_dt) per step
+        max_cmd_steps = term.cfg.resampling_time_range[1] / env.step_dt
+        err_xy = term.metrics["error_vel_xy"][env_ids] * max_cmd_steps / steps
+        limit = torch.full_like(err_xy, max_err_xy)
+        if max_err_xy_by_type:
+            names = list(gen.sub_terrains.keys())
+            types = terrain.terrain_types[env_ids]
+            for name, v in max_err_xy_by_type.items():
+                limit[types == names.index(name)] = float(v)
+        move_up = ~failed & full & (err_xy < limit)
+        move_down = failed & ~move_up
+        terrain.update_env_origins(env_ids, move_up, move_down)
+
+    levels = terrain.terrain_levels.float()
+    result: dict[str, torch.Tensor] = {"mean": levels.mean(), "max": levels.max()}
+    names = list(gen.sub_terrains.keys())
+    origins = terrain.terrain_origins
+    if origins is not None and origins.shape[1] == len(names):
+        for i, name in enumerate(names):
+            mask = terrain.terrain_types == i
+            if mask.any():
+                result[name] = levels[mask].mean()
+    return result
+
+# =============================================================================
+# QDD biped skills (Mjlab-Skill-QddBiped): keyframe tracking from a JSON spec
+# =============================================================================
+# The skill spec (tasks/qdd_skill.py) is turned into a dense reference at the
+# policy rate (joint targets, torso pitch / roll / height, torso orientation with
+# the soles flat). SkillClockCommand owns it: skill step k = episode step + k0
+# (k0 > 0 for reference-state-initialised episodes), phase s = k / n in [0, 1].
+# The policy sees the phase in the walking policy's gait_phase slot as
+# [sin(pi s), cos(pi s)] (policy_io.json "skill"), and zeros in the command slot.
+
+
+class ZeroTwistCommand(CommandTerm):
+    """Twist command that is always [0, 0, 0] (keeps the walking obs layout)."""
+
+    cfg: "ZeroTwistCommandCfg"
+
+    def __init__(self, cfg: "ZeroTwistCommandCfg", env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        self._zeros = torch.zeros(self.num_envs, 3, device=self.device)
+
+    @property
+    def command(self) -> torch.Tensor:
+        return self._zeros
+
+    def _update_metrics(self) -> None:
+        pass
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        pass
+
+    def _update_command(self) -> None:
+        pass
+
+
+@_dataclass(kw_only=True)
+class ZeroTwistCommandCfg(CommandTermCfg):
+    resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)
+
+    def build(self, env: ManagerBasedRlEnv) -> ZeroTwistCommand:
+        return ZeroTwistCommand(self, env)
+
+
+class SkillClockCommand(CommandTerm):
+    """Skill reference + clock. ``command`` = phase s in [0, 1], shape [B, 1].
+
+    Reference-state initialisation (RSI): at reset a fraction ``rsi_fraction`` of
+    the envs start at a random skill step k0 in the reference pose (joints, torso
+    height and orientation with flat soles, reference joint velocity); the rest
+    start at k0 = 0 from the standing pose, like on the robot."""
+
+    cfg: "SkillClockCommandCfg"
+
+    def __init__(self, cfg: "SkillClockCommandCfg", env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        from mjlab_microduck.tasks import qdd_skill
+
+        self.spec = qdd_skill.load_spec_text(cfg.spec_text, cfg.spec_source)
+        if abs(env.step_dt - self.spec["policy_dt_s"]) > 1e-9:
+            raise ValueError(f"env step {env.step_dt} s != skill policy period {self.spec['policy_dt_s']} s")
+        ref = qdd_skill.build_reference(self.spec, dt=env.step_dt)
+        dev = self.device
+
+        def f(a):
+            return torch.tensor(np.asarray(a), dtype=torch.float32, device=dev)
+
+        self.n = len(ref["t"]) - 1  # last valid index (= total / dt)
+        self.ref_q = f(ref["q"])  # [n+1, 10] absolute, QDD_JOINT_NAMES order
+        self.ref_dq = torch.zeros_like(self.ref_q)
+        self.ref_dq[1:-1] = (self.ref_q[2:] - self.ref_q[:-2]) / (2.0 * env.step_dt)
+        self.ref_pitch = f(ref["pitch"])
+        self.ref_roll = f(ref["roll"])
+        self.ref_height = f(ref["height"])
+        self.ref_quat = f(ref["quat"])
+        self.in_skill = torch.tensor(ref["in_skill"], dtype=torch.bool, device=dev)
+        # contact schedule (schema 2): masks per skill step (all False without a flight)
+        b = lambda key: torch.tensor(ref[key], dtype=torch.bool, device=dev)  # noqa: E731
+        self.has_flight = bool(ref["flights"])
+        self.flight = self.spec.get("flight") or {}
+        self.ref_in_air = b("in_air")
+        self.ref_air_window = b("air_window")
+        self.ref_fast_window = b("fast_window")
+        self.ref_height_window = b("height_window")
+        self.ref_near_switch = b("near_switch")
+        self.ref_com_z = f(ref["com_z_ref"])
+        self.ref_com_vz = f(ref["com_vz_ref"])
+        rsi_ok = np.asarray(ref["rsi_ok"]).copy()
+        rsi_ok[0] = rsi_ok[-1] = False
+        self.rsi_steps = torch.tensor(np.flatnonzero(rsi_ok), dtype=torch.long, device=dev)
+        self.rsi_jump_steps = torch.tensor(np.flatnonzero(ref["rsi_jump"]), dtype=torch.long, device=dev)
+        focus = np.zeros_like(rsi_ok)
+        if cfg.rsi_focus_window is not None:
+            t_ref = np.asarray(ref["t"])
+            focus = rsi_ok & (t_ref >= cfg.rsi_focus_window[0]) & (t_ref <= cfg.rsi_focus_window[1])
+        self.rsi_focus_steps = torch.tensor(np.flatnonzero(focus), dtype=torch.long, device=dev)
+        self.rsi_height = f(ref["rsi_height"])
+        self.rsi_quat = f(ref["rsi_quat"])
+        self.rsi_vz = f(ref["rsi_vz"])
+        self.k0 = torch.zeros(self.num_envs, dtype=torch.long, device=dev)
+        self.asset: Entity = env.scene[cfg.asset_name]
+        from mjlab_microduck.robot.qdd_biped_constants import QDD_JOINT_NAMES
+
+        ids, _ = self.asset.find_joints(QDD_JOINT_NAMES, preserve_order=True)
+        self.joint_ids = torch.tensor(ids, dtype=torch.long, device=dev)
+
+    # --- clock -----------------------------------------------------------------
+    @property
+    def step_index(self) -> torch.Tensor:
+        """[B] skill step k (clamped to the reference length)."""
+        k = self._env.episode_length_buf.long() + self.k0
+        return torch.clamp(k, 0, self.n)
+
+    @property
+    def phase(self) -> torch.Tensor:
+        return (self.step_index.float() / self.n).unsqueeze(1)
+
+    @property
+    def command(self) -> torch.Tensor:
+        return self.phase
+
+    def done(self) -> torch.Tensor:
+        return (self._env.episode_length_buf.long() + self.k0) >= self.n
+
+    # --- reference at the current step -----------------------------------------
+    def q_ref(self) -> torch.Tensor:
+        return self.ref_q[self.step_index]
+
+    def torso_ref(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        k = self.step_index
+        return self.ref_pitch[k], self.ref_roll[k], self.ref_height[k]
+
+    def settling(self) -> torch.Tensor:
+        """[B] bool: past the motion, in the return-to-stand phase."""
+        return ~self.in_skill[self.step_index]
+
+    def joint_pos(self) -> torch.Tensor:
+        return self.asset.data.joint_pos[:, self.joint_ids]
+
+    def mask(self, table: torch.Tensor) -> torch.Tensor:
+        """[B] bool: a per-step reference mask (in_air, air_window, ...) at the current step."""
+        return table[self.step_index]
+
+    def on_ground(self) -> torch.Tensor:
+        """[B] float: 1 outside the flight + landing window (flat-sole references valid)."""
+        return (~self.mask(self.ref_air_window)).float()
+
+    def _update_metrics(self) -> None:
+        pass
+
+    def _update_command(self) -> None:
+        pass
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        n_env = len(env_ids)
+        k0 = torch.zeros(n_env, dtype=torch.long, device=self.device)
+        if self.cfg.rsi_fraction > 0.0 and n_env > 0:
+            use = torch.rand(n_env, device=self.device) < self.cfg.rsi_fraction
+            pick = self.rsi_steps[torch.randint(0, len(self.rsi_steps), (n_env,), device=self.device)]
+            if len(self.rsi_jump_steps) and self.cfg.rsi_jump_fraction > 0.0:
+                # part of the RSI starts inside the jump (push-off / flight) so landing gets data
+                pj = self.rsi_jump_steps[torch.randint(0, len(self.rsi_jump_steps), (n_env,), device=self.device)]
+                jump = torch.rand(n_env, device=self.device) < self.cfg.rsi_jump_fraction
+                pick = torch.where(jump, pj, pick)
+            if len(self.rsi_focus_steps) and self.cfg.rsi_focus_fraction > 0.0:
+                # episodes centred on the jump: start in the crouch just before the push
+                pf = self.rsi_focus_steps[torch.randint(0, len(self.rsi_focus_steps), (n_env,), device=self.device)]
+                foc = torch.rand(n_env, device=self.device) < self.cfg.rsi_focus_fraction
+                pick = torch.where(foc, pf, pick)
+            k0 = torch.where(use, pick, k0)
+        self.k0[env_ids] = k0
+        rsi = env_ids[k0 > 0]
+        if len(rsi) == 0:
+            return
+        from mjlab.utils.lab_api.math import quat_mul, yaw_quat
+
+        k = self.k0[rsi]
+        asset = self.asset
+        q = asset.data.joint_pos[rsi].clone()
+        dq = torch.zeros_like(q)
+        q[:, self.joint_ids] = self.ref_q[k]
+        dq[:, self.joint_ids] = self.ref_dq[k]
+        asset.write_joint_state_to_sim(q, dq, env_ids=rsi)
+        root = torch.zeros(len(rsi), 13, device=self.device)
+        root[:, 0:2] = asset.data.root_link_pos_w[rsi, 0:2]
+        root[:, 2] = self.rsi_height[k] + self.cfg.rsi_height_offset
+        root[:, 3:7] = quat_mul(yaw_quat(asset.data.root_link_quat_w[rsi]), self.rsi_quat[k])
+        root[:, 9] = self.rsi_vz[k]
+        asset.write_root_state_to_sim(root, env_ids=rsi)
+
+
+@_dataclass(kw_only=True)
+class SkillClockCommandCfg(CommandTermCfg):
+    resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)  # reset only
+    spec_text: str = ""  # validated skill JSON (qdd_skill.load_spec_text)
+    spec_source: str = "<cfg>"
+    asset_name: str = "robot"
+    rsi_fraction: float = 0.3
+    rsi_jump_fraction: float = 0.0  # of the RSI starts: inside a jump (push-off / flight)
+    rsi_height_offset: float = 0.003  # m, spawn the soles just above the floor
+    rsi_focus_window: tuple[float, float] | None = None  # s: part of the RSI starts in this window ...
+    rsi_focus_fraction: float = 0.0  # ... (fraction of the RSI starts)
+
+    def build(self, env: ManagerBasedRlEnv) -> SkillClockCommand:
+        return SkillClockCommand(self, env)
+
+
+def _qdd_skill(env: ManagerBasedRlEnv, command_name: str) -> SkillClockCommand:
+    term = env.command_manager.get_term(command_name)
+    assert isinstance(term, SkillClockCommand)
+    return term
+
+
+def skill_phase_obs(env: ManagerBasedRlEnv, command_name: str = "skill") -> torch.Tensor:
+    """[sin(pi s), cos(pi s)], s = skill phase in [0, 1] (policy_io.json gait_phase slot)."""
+    ang = math.pi * _qdd_skill(env, command_name).phase
+    return torch.cat((torch.sin(ang), torch.cos(ang)), dim=1)
+
+
+def _torso_pitch_roll(asset: Entity) -> tuple[torch.Tensor, torch.Tensor]:
+    """Torso pitch (+ nose down) / roll (+ left side up) from projected gravity
+    (same convention as qdd_skill.pitch_roll_from_gravity)."""
+    g = asset.data.projected_gravity_b
+    return torch.atan2(g[:, 0], -g[:, 2]), torch.atan2(-g[:, 1], -g[:, 2])
+
+
+def skill_joint_tracking(
+    env: ManagerBasedRlEnv, std: float, command_name: str = "skill", fast_std_scale: float = 1.0
+) -> torch.Tensor:
+    """REWARD in [0, 1]: exp(-mean_j (q_j - q_ref_j)^2 / std^2); std x fast_std_scale in
+    the push-off .. landing window of a jump (the reference is only a guide there)."""
+    sk = _qdd_skill(env, command_name)
+    err = torch.mean(torch.square(sk.joint_pos() - sk.q_ref()), dim=1)
+    env.extras["log"]["Metrics/skill_joint_rmse_deg"] = torch.rad2deg(torch.sqrt(torch.nan_to_num(err).mean()))
+    s = torch.where(sk.mask(sk.ref_fast_window), std * fast_std_scale, std)
+    return torch.nan_to_num(torch.exp(-err / s**2), nan=0.0)
+
+
+def skill_torso_orientation(env: ManagerBasedRlEnv, std: float, command_name: str = "skill") -> torch.Tensor:
+    """REWARD in [0, 1]: torso pitch / roll vs. the reference (flat-sole kinematics)."""
+    sk = _qdd_skill(env, command_name)
+    pitch, roll = _torso_pitch_roll(sk.asset)
+    p_ref, r_ref, _ = sk.torso_ref()
+    err = torch.square(pitch - p_ref) + torch.square(roll - r_ref)
+    log = env.extras["log"]
+    log["Metrics/skill_pitch_err_deg"] = torch.rad2deg(torch.nan_to_num(torch.abs(pitch - p_ref)).mean())
+    # flight / landing window: no flat-sole reference (flight rotation is penalised instead)
+    return torch.nan_to_num(torch.exp(-err / std**2), nan=0.0) * sk.on_ground()
+
+
+def skill_torso_height(env: ManagerBasedRlEnv, std: float, command_name: str = "skill") -> torch.Tensor:
+    """REWARD in [0, 1]: torso origin height (flat ground) vs. the reference."""
+    sk = _qdd_skill(env, command_name)
+    _, _, h_ref = sk.torso_ref()
+    err = torch.square(sk.asset.data.root_link_pos_w[:, 2] - h_ref)
+    return torch.nan_to_num(torch.exp(-err / std**2), nan=0.0) * sk.on_ground()
+
+
+def skill_balance(
+    env: ManagerBasedRlEnv,
+    lin_std: float,
+    yaw_std: float,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """REWARD in [0, 1]: the robot stays where it is (no drift / stepping / spinning):
+    exp(-|v_com_xy|^2 / lin_std^2 - w_z^2 / yaw_std^2)."""
+    asset: Entity = env.scene[asset_cfg.name]
+    v = asset.data.root_com_lin_vel_w[:, :2]
+    wz = asset.data.root_link_ang_vel_w[:, 2]
+    err = torch.sum(torch.square(v), dim=1) / lin_std**2 + torch.square(wz) / yaw_std**2
+    return torch.nan_to_num(torch.exp(-err), nan=0.0)
+
+
+def skill_feet_contact(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
+    """REWARD in [0, 1]: fraction of the two soles touching the floor (support both_feet)."""
+    from mjlab.sensor import ContactSensor
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    assert sensor.data.found is not None
+    return (sensor.data.found > 0).float().mean(dim=1)
+
+
+def skill_foot_slip(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """COST (>= 0): squared horizontal sole speed of the feet in contact [(m/s)^2]."""
+    from mjlab.sensor import ContactSensor
+
+    asset: Entity = env.scene[asset_cfg.name]
+    sensor: ContactSensor = env.scene[sensor_name]
+    assert sensor.data.found is not None
+    contact = (sensor.data.found > 0).float()
+    v = asset.data.site_lin_vel_w[:, asset_cfg.site_ids, :2]
+    return torch.nan_to_num(torch.sum(torch.sum(torch.square(v), dim=-1) * contact, dim=1), nan=0.0)
+
+
+def skill_final_stand(
+    env: ManagerBasedRlEnv,
+    std: float,
+    vel_std: float,
+    command_name: str = "skill",
+) -> torch.Tensor:
+    """REWARD in [0, 1], only in the return-to-stand phase (t >= duration): standing
+    joint pose, upright torso, joints at rest."""
+    sk = _qdd_skill(env, command_name)
+    asset = sk.asset
+    q0 = asset.data.default_joint_pos[:, sk.joint_ids]
+    err_q = torch.mean(torch.square(sk.joint_pos() - q0), dim=1)
+    pitch, roll = _torso_pitch_roll(asset)
+    err_tilt = torch.square(pitch) + torch.square(roll)
+    err_v = torch.mean(torch.square(asset.data.joint_vel[:, sk.joint_ids]), dim=1)
+    r = torch.exp(-(err_q + err_tilt) / std**2 - err_v / vel_std**2)
+    return torch.nan_to_num(r * sk.settling().float(), nan=0.0)
+
+
+def skill_done(env: ManagerBasedRlEnv, command_name: str = "skill") -> torch.Tensor:
+    """Termination (time-out): the skill + return-to-stand phase is over."""
+    return _qdd_skill(env, command_name).done()
+
+
+# =============================================================================
+# QDD biped jumps (skill spec schema 2: contact schedule with flight phases)
+# =============================================================================
+# All terms read the skill's per-step masks (SkillClockCommand.ref_*): in_air
+# (scheduled flight), air_window (flight + landing), fast_window (push-off ..
+# landing), height_window (push-off + flight), near_switch (+-CONTACT_TOL_S around
+# a scheduled take-off / touchdown).
+
+
+def _robot_mass(env: ManagerBasedRlEnv, asset: Entity) -> float:
+    """Nominal whole-robot mass [kg] (cached on the env)."""
+    cache = env.__dict__.setdefault("_qdd_robot_mass", {})
+    key = id(asset)
+    if key not in cache:
+        m = env.sim.mj_model
+        cache[key] = float(m.body_subtreemass[int(asset.indexing.root_body_id)])
+    return cache[key]
+
+
+def robot_com(env: ManagerBasedRlEnv, asset: Entity) -> tuple[torch.Tensor, torch.Tensor]:
+    """Whole-robot CoM position [B, 3] and velocity [B, 3] in the world frame."""
+    pos = asset.data.data.subtree_com[:, asset.indexing.root_body_id]
+    mass = env.sim.model.body_mass[..., asset.indexing.body_ids]
+    if mass.ndim == 1:
+        mass = mass.unsqueeze(0)
+    v = asset.data.body_com_lin_vel_w  # [B, nb, 3]
+    vel = torch.sum(mass.unsqueeze(-1) * v, dim=1) / torch.sum(mass, dim=-1, keepdim=True)
+    return pos, vel
+
+
+def skill_contact_schedule(
+    env: ManagerBasedRlEnv, sensor_name: str, command_name: str = "skill", air_gain: float = 1.0
+) -> torch.Tensor:
+    """REWARD in [0, air_gain] (replaces skill_feet_contact for a jump): fraction of the
+    soles doing what the schedule says (down on the floor / in the air; airborne steps
+    pay air_gain: the flight is a few steps of a 200-step episode); within
+    CONTACT_TOL_S of a scheduled take-off / touchdown any SYMMETRIC state pays 1 and a
+    single foot pays 0 (take off and land with both feet together)."""
+    from mjlab.sensor import ContactSensor
+
+    sk = _qdd_skill(env, command_name)
+    sensor: ContactSensor = env.scene[sensor_name]
+    assert sensor.data.found is not None
+    n_down = (sensor.data.found > 0).float().sum(dim=1)
+    air = sk.mask(sk.ref_in_air)
+    r = torch.where(air, air_gain * (1.0 - 0.5 * n_down), 0.5 * n_down)
+    r = torch.where(sk.mask(sk.ref_near_switch), (n_down != 1.0).float(), r)
+    if air.any():
+        env.extras["log"]["Metrics/hop_airborne_frac"] = (n_down[air] == 0).float().mean()
+    return r
+
+
+def skill_flight_height(
+    env: ManagerBasedRlEnv,
+    std: float,
+    vel_std: float = 0.3,
+    command_name: str = "skill",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """REWARD in [0, 1] in the push-off + flight window: whole-robot CoM height vs. the
+    reference (flat-sole CoM during the push, then a ballistic flight to the target
+    CoM rise of the spec). Tracks a trajectory, it does not pay for jumping higher."""
+    sk = _qdd_skill(env, command_name)
+    asset: Entity = env.scene[asset_cfg.name]
+    com, vel = robot_com(env, asset)
+    k = sk.step_index
+    err = torch.square(com[:, 2] - sk.ref_com_z[k])
+    err_v = torch.square(vel[:, 2] - sk.ref_com_vz[k])
+    air = sk.mask(sk.ref_in_air)
+    if air.any():
+        env.extras["log"]["Metrics/hop_com_err_cm"] = 100.0 * torch.sqrt(err[air]).mean()
+    # height + vertical speed (the speed term gives the push-off a gradient before any flight)
+    r = 0.5 * torch.exp(-err / std**2) + 0.5 * torch.exp(-err_v / vel_std**2)
+    return torch.nan_to_num(r, nan=0.0) * sk.mask(sk.ref_height_window).float()
+
+
+def skill_takeoff_speed_cost(
+    env: ManagerBasedRlEnv,
+    max_speed: float,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """COST (>= 0): (CoM upward speed above max_speed)^2 [(m/s)^2], always on (bus
+    current / landing load limit of the spec)."""
+    asset: Entity = env.scene[asset_cfg.name]
+    _, vel = robot_com(env, asset)
+    vz = vel[:, 2]
+    env.extras["log"]["Metrics/hop_com_vz_max"] = torch.nan_to_num(vz).max()
+    return torch.nan_to_num(torch.square(torch.clamp(vz - max_speed, min=0.0)), nan=0.0)
+
+
+def skill_flight_rotation_cost(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    command_name: str = "skill",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """COST (>= 0): torso pitch / roll rate^2 while airborne (scheduled flight or both
+    soles off the floor): take off with zero angular momentum, no rotation in flight."""
+    from mjlab.sensor import ContactSensor
+
+    sk = _qdd_skill(env, command_name)
+    asset: Entity = env.scene[asset_cfg.name]
+    sensor: ContactSensor = env.scene[sensor_name]
+    assert sensor.data.found is not None
+    airborne = (sensor.data.found > 0).sum(dim=1) == 0
+    on = sk.mask(sk.ref_in_air) | airborne
+    w = asset.data.root_link_ang_vel_b[:, :2]
+    return torch.nan_to_num(torch.sum(torch.square(w), dim=1) * on.float(), nan=0.0)
+
+
+def skill_landing_load_cost(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    limit_mg: float,
+    soft_fraction: float = 0.6,
+    hard_gain: float = 10.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """COST (>= 0): per-foot peak vertical ground force over the physics substeps of
+    this policy step, in units of the robot weight (m g): relu(F - soft)^2 +
+    hard_gain * relu(F - limit)^2 with soft = soft_fraction * limit, summed over the
+    feet. The sensor needs history_length = decimation (force at every substep)."""
+    from mjlab.sensor import ContactSensor
+
+    asset: Entity = env.scene[asset_cfg.name]
+    sensor: ContactSensor = env.scene[sensor_name]
+    fh = sensor.data.force_history  # [B, 2, H, 3] (netforce: world frame)
+    f = fh[..., 2].abs().amax(dim=-1) if fh is not None else sensor.data.force[..., 2].abs()
+    x = f / (_robot_mass(env, asset) * 9.81)  # [B, 2]
+    env.extras["log"]["Metrics/landing_peak_mg"] = torch.nan_to_num(x).max()
+    soft = soft_fraction * limit_mg
+    c = torch.square(torch.clamp(x - soft, min=0.0)) + hard_gain * torch.square(torch.clamp(x - limit_mg, min=0.0))
+    return torch.nan_to_num(c.sum(dim=1), nan=0.0)
+
+
+def skill_toe_first(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    angle_scale_rad: float = 0.17,
+    command_name: str = "skill",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """REWARD in [-1, 1] per foot at its touchdown (first contact) in the flight /
+    landing window: sole toe-down angle / angle_scale (clamped), i.e. land on the toes
+    with the ankle plantar-flexed; heel first or flat pays <= 0."""
+    from mjlab.sensor import ContactSensor
+
+    sk = _qdd_skill(env, command_name)
+    asset: Entity = env.scene[asset_cfg.name]
+    sensor: ContactSensor = env.scene[sensor_name]
+    first = sensor.compute_first_contact(env.step_dt)  # [B, 2]
+    g = asset.data.gravity_vec_w / torch.linalg.norm(asset.data.gravity_vec_w, dim=-1, keepdim=True)
+    quats = asset.data.site_quat_w[:, asset_cfg.site_ids, :]
+    n = quats.shape[1]
+    proj = quat_apply_inverse(quats.reshape(-1, 4), g.repeat_interleave(n, dim=0)).reshape(-1, n, 3)
+    toe_down = torch.asin(torch.clamp(proj[..., 0], -1.0, 1.0))  # + = toes below the heel
+    r = torch.clamp(toe_down / angle_scale_rad, -1.0, 1.0) * first.float()
+    win = sk.mask(sk.ref_air_window) | sk.mask(sk.ref_near_switch)
+    return torch.nan_to_num(r.sum(dim=1) * win.float(), nan=0.0)
+
+
+def skill_joint_power_cost(env: ManagerBasedRlEnv, asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG) -> torch.Tensor:
+    """COST (>= 0): motoring mechanical power sum_j relu(tau_j * qd_j) [W] (bus
+    current; braking is free)."""
+    asset: Entity = env.scene[asset_cfg.name]
+    p = asset.data.qfrc_actuator * asset.data.joint_vel
+    return torch.nan_to_num(torch.clamp(p, min=0.0).sum(dim=1), nan=0.0)
+
+
+def skill_action_rate(env: ManagerBasedRlEnv, fast_scale: float = 0.1, command_name: str = "skill") -> torch.Tensor:
+    """COST (>= 0): |a_t - a_{t-1}|^2, times fast_scale in the push-off .. landing
+    window of a jump (a push needs large, fast target changes)."""
+    sk = _qdd_skill(env, command_name)
+    am = env.action_manager
+    c = torch.sum(torch.square(am.action - am.prev_action), dim=1)
+    return c * torch.where(sk.mask(sk.ref_fast_window), fast_scale, 1.0)
+
+
+def skill_feet_flat(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    height_threshold: float = 0.02,
+    command_name: str = "skill",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """COST (>= 0): feet_tilt_near_ground, off in the flight / landing window
+    (toe-first touchdown)."""
+    sk = _qdd_skill(env, command_name)
+    return feet_tilt_near_ground(env, sensor_name, height_threshold, asset_cfg) * sk.on_ground()
+
+
+@requires_model_fields("geom_solref")
+def randomize_geom_solref(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor | None,
+    timeconst_range: tuple[float, float],
+    dampratio_range: tuple[float, float],
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> None:
+    """Contact stiffness / damping of the given geoms (the soles have priority 1, so
+    their solref sets the sole-floor contact): solref = (timeconst, dampratio),
+    absolute. Models the floor hardness and the sole pad compliance (landing impact)."""
+    from mjlab.envs.mdp.dr._core import _randomize_model_field
+
+    _randomize_model_field(
+        env,
+        env_ids,
+        "geom_solref",
+        entity_type="geom",
+        ranges={0: timeconst_range, 1: dampratio_range},
+        operation="abs",
+        asset_cfg=asset_cfg,
+        default_axes=[0, 1],
+        valid_axes=[0, 1],
+    )
+
+
+def randomize_qdd_motor_envelope(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor | None,
+    v_bus_range: tuple[float, float],
+    strength_range: tuple[float, float],
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> None:
+    """Per env: motor bus voltage (battery charge / sag) and motor strength (torque
+    constant) of every QddMotorActuator (torque-speed envelope)."""
+    from mjlab_microduck.actuator.qdd_motor import QddMotorActuator
+
+    asset: Entity = env.scene[asset_cfg.name]
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=env.device)
+    n = len(env_ids)
+    v = torch.empty(n, device=env.device).uniform_(*v_bus_range)
+    s = torch.empty(n, device=env.device).uniform_(*strength_range)
+    for act in asset.actuators:
+        if isinstance(act, QddMotorActuator):
+            act.set_envelope(env_ids, v_bus=v, strength=s)
+
+
+# =============================================================================
+# QDD biped skills with a feed-forward reference table (skill spec "reference_table")
+# =============================================================================
+# The low level plays back the table (joint position target, velocity target, torque
+# feed-forward) at the physics rate and the policy action is a residual around it:
+#   q* = q_ref(t) + scale * residual_scale(t) * residual_gain * a,  dq* = dq_ref(t),
+#   tau_ff = tau_ref(t),  t = skill time of the physics substep (linear interpolation
+#   of the table rows). The Rust controller does the same at its control rate
+#   (policy_io skill.reference).
+
+
+class SkillReferenceJointPositionAction(_JointAction):
+    """Joint position action as a residual around the skill's feed-forward table."""
+
+    cfg: "SkillReferenceJointPositionActionCfg"
+
+    def __init__(self, cfg: "SkillReferenceJointPositionActionCfg", env: ManagerBasedRlEnv):
+        super().__init__(cfg=cfg, env=env)
+        from mjlab_microduck.robot.qdd_biped_constants import QDD_JOINT_NAMES
+        from mjlab_microduck.tasks import qdd_skill
+
+        sk = _qdd_skill(env, cfg.command_name)
+        table = sk.spec.get("_table")
+        if table is None:
+            raise ValueError("SkillReferenceJointPositionAction needs a skill spec with a reference_table")
+        self._env_ref = env
+        self._dec = int(env.cfg.decimation)
+        pdt = env.physics_dt
+        n_sub = (sk.n + 1) * self._dec
+        t = np.arange(n_sub) * pdt
+        # joints the table does not have (the arms, tasks/qdd_biped_arms.py): reference = the
+        # default pose at rest (q = default, dq = tau_ff = 0) and the full residual.
+        names = list(self._target_names)
+        known = [k for k, nm in enumerate(names) if nm in QDD_JOINT_NAMES]
+        order = [QDD_JOINT_NAMES.index(names[k]) for k in known]
+        default = self._entity.data.default_joint_pos[0, self._target_ids].detach().cpu().numpy()
+        f = lambda a: torch.tensor(np.asarray(a, dtype=np.float32), device=self.device)  # noqa: E731
+
+        def full(key, fill):
+            out = np.tile(np.asarray(fill, dtype=np.float64), (n_sub, 1))
+            out[:, known] = qdd_skill.sample_table(table, t, key)[:, order]
+            return out
+
+        ref_q = full("q", default)
+        ref_dq = full("dq", np.zeros(len(names)))
+        # joints outside the table with keyed targets (the arm swing of a jump): smoothstep
+        # from key to key (zero speed at every key), the velocity target its derivative
+        for pat, keys in (cfg.extra_keys or {}).items():
+            cols = [k for k, nm in enumerate(names) if k not in known and re.fullmatch(pat, nm)]
+            if not cols:
+                raise ValueError(f"extra_keys: {pat!r} matches no joint outside the reference table")
+            kq, kdq = smoothstep_keys(keys, t)
+            ref_q[:, cols] = kq[:, None]
+            ref_dq[:, cols] = kdq[:, None]
+        self.ref_q = f(ref_q)
+        self.ref_dq = f(ref_dq)
+        self.ref_tau = f(full("tau_ff", np.zeros(len(names))))
+        self.ref_res = f(qdd_skill.sample_table(table, t, "residual_scale"))
+        if table.get("residual_scale_joints") is not None:
+            # per-joint factor (e.g. the hip pitch residual shrinks near its -100 deg limit)
+            rsj = np.ones((n_sub, len(names)))
+            rsj[:, known] = qdd_skill.sample_table(
+                {"dt": table["dt"], "rsj": table["residual_scale_joints"]}, t, "rsj"
+            )[:, order]
+            self.ref_rsj = f(rsj)
+        else:
+            self.ref_rsj = torch.ones_like(self.ref_q)
+        self._n_sub = n_sub
+        # motor bus current (analysis/hop.py electrical model), max over the physics substeps of
+        # the current policy step (skill_bus_current_cost)
+        self.bus_max = torch.zeros(env.num_envs, device=self.device)
+        # ... and of its 5 ms average (2 substeps of 2.5 ms; the LM5069 trips at 32-41 A for 4.7 ms):
+        # skill_bus_overcurrent
+        self.bus5_max = torch.zeros(env.num_envs, device=self.device)
+        self._bus_prev = torch.zeros(env.num_envs, device=self.device)
+        self._sub = 0
+        self.residual_gain = float(cfg.residual_gain)
+        self.zero_residual = bool(cfg.zero_residual)
+
+    def process_actions(self, actions: torch.Tensor):
+        self._raw_actions[:] = actions
+        self._sub = 0
+        self.bus_max.zero_()
+        self.bus5_max.zero_()
+
+    def _index(self) -> torch.Tensor:
+        sk = _qdd_skill(self._env_ref, self.cfg.command_name)
+        k = sk.step_index * self._dec + self._sub
+        return torch.clamp(k, 0, self._n_sub - 1)
+
+    def apply_actions(self) -> None:
+        # bus current of the physics step just taken (torque applied there, speed after it)
+        i_bus = qdd_bus_current(self._env_ref, self._entity)
+        self.bus_max = torch.maximum(self.bus_max, i_bus)
+        self.bus5_max = torch.maximum(self.bus5_max, 0.5 * (i_bus + self._bus_prev))
+        self._bus_prev = i_bus
+        i = self._index()
+        res = self.ref_res[i].unsqueeze(1) * self.ref_rsj[i] * (self._scale * self.residual_gain)
+        a = torch.zeros_like(self._raw_actions) if self.zero_residual else self._raw_actions
+        target = self.ref_q[i] + res * a
+        self._processed_actions = target
+        encoder_bias = self._entity.data.encoder_bias[:, self._target_ids]
+        self._entity.set_joint_position_target(target - encoder_bias, joint_ids=self._target_ids)
+        self._entity.set_joint_velocity_target(self.ref_dq[i], joint_ids=self._target_ids)
+        self._entity.set_joint_effort_target(self.ref_tau[i], joint_ids=self._target_ids)
+        self._sub += 1
+
+
+@_dataclass(kw_only=True)
+class SkillReferenceJointPositionActionCfg(_JointPositionActionCfgBase):
+    command_name: str = "skill"
+    residual_gain: float = 1.0  # global multiplier on the residual (curriculum)
+    zero_residual: bool = False  # play the table alone (validation)
+    # joint-name regex -> ((t_s, q_rad), ...): keyed targets for joints the table does not
+    # have (arm swing); None = those joints rest at the default pose
+    extra_keys: Optional[dict] = None
+
+    def build(self, env: ManagerBasedRlEnv) -> SkillReferenceJointPositionAction:
+        return SkillReferenceJointPositionAction(self, env)
+
+
+def smoothstep_keys(keys, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Target and its time derivative at times t for keys ((t_s, q), ...) (t_s increasing):
+    smoothstep from each key to the next (zero speed at every key), the first key before
+    it, the last after it."""
+    kt = np.asarray([k[0] for k in keys], dtype=np.float64)
+    kq = np.asarray([k[1] for k in keys], dtype=np.float64)
+    if len(kt) == 0 or np.any(np.diff(kt) <= 0):
+        raise ValueError("keys need increasing times")
+    q = np.full(len(t), kq[-1])
+    dq = np.zeros(len(t))
+    q[t <= kt[0]] = kq[0]
+    for j in range(len(kt) - 1):
+        m = (t > kt[j]) & (t <= kt[j + 1])
+        d = kt[j + 1] - kt[j]
+        u = (t[m] - kt[j]) / d
+        q[m] = kq[j] + (kq[j + 1] - kq[j]) * u * u * (3.0 - 2.0 * u)
+        dq[m] = (kq[j + 1] - kq[j]) * 6.0 * u * (1.0 - u) / d
+    return q, dq
+
+
+def skill_extra_ref_tracking(
+    env: ManagerBasedRlEnv, std: float, joint_names: tuple, action_name: str = "joint_pos"
+) -> torch.Tensor:
+    """REWARD in [0, 1]: exp(-mean_j (q_j - q_ref_j)^2 / std^2) over joints with keyed
+    targets in the reference action (extra_keys, e.g. the arm swing), at the end of this
+    policy step."""
+    term = env.action_manager.get_term(action_name)
+    asset = term._entity
+    cache = env.__dict__.setdefault("_skill_extra_ref_ids", {})
+    key = (action_name, tuple(joint_names))
+    if key not in cache:
+        names = list(term._target_names)
+        cols = [names.index(n) for n in joint_names]
+        jids = term._target_ids[cols] if isinstance(term._target_ids, torch.Tensor) else [term._target_ids[c] for c in cols]
+        cache[key] = (torch.tensor(cols, device=env.device), torch.as_tensor(jids, device=env.device))
+    cols, jids = cache[key]
+    i = torch.clamp(term._index() - 1, 0, term._n_sub - 1)
+    ref = term.ref_q[i][:, cols]
+    err = torch.mean(torch.square(asset.data.joint_pos[:, jids] - ref), dim=1)
+    env.extras["log"]["Metrics/skill_arm_rmse_deg"] = torch.rad2deg(torch.sqrt(torch.nan_to_num(err).mean()))
+    return torch.nan_to_num(torch.exp(-err / std**2), nan=0.0)
+
+
+def joint_torque_sq_cost(env: ManagerBasedRlEnv, joint_regex: str = r".*ankle_pitch", log_name: str = "ankle") -> torch.Tensor:
+    """COST (>= 0): sum of the squared applied torques (qfrc_actuator) of the joints
+    matching joint_regex [Nm^2]. Logs their RMS over the batch (Metrics/<log_name>_tau_rms_nm):
+    the motor heating figure the mechanical review compares to the rated torque."""
+    asset: Entity = env.scene["robot"]
+    cache = env.__dict__.setdefault("_joint_torque_sq_ids", {})
+    if joint_regex not in cache:
+        ids = [i for i, n in enumerate(asset.joint_names) if re.fullmatch(joint_regex, n)]
+        if not ids:
+            raise ValueError(f"joint_torque_sq_cost: no joint matches {joint_regex!r}")
+        cache[joint_regex] = torch.tensor(ids, device=env.device)
+    tau = asset.data.qfrc_actuator[:, cache[joint_regex]]
+    sq = torch.square(torch.nan_to_num(tau))
+    env.extras["log"][f"Metrics/{log_name}_tau_rms_nm"] = torch.sqrt(sq.mean())
+    return sq.sum(dim=1)
+
+
+def arm_bending_moment(env: ManagerBasedRlEnv, sensor_names: tuple[str, ...]) -> torch.Tensor:
+    """[B] largest bending moment [Nm] across the arm joint torque sensors: the torque the
+    parent applies to the link at the joint (MuJoCo torque sensor, site frame x forward,
+    y the joint axis, z along the link), without its joint-axis part (the motor torque):
+    |(Mx, Mz)|. This is what the shoulder mount, the arm plates and the motor bearings carry
+    (out-of-plane bending of the arm, twist about the link)."""
+    out = None
+    for name in sensor_names:
+        t = torch.nan_to_num(env.scene.sensors[name].data)
+        m = torch.sqrt(t[:, 0] ** 2 + t[:, 2] ** 2)
+        out = m if out is None else torch.maximum(out, m)
+    assert out is not None
+    return out
+
+
+def arm_joint_moment_cost(
+    env: ManagerBasedRlEnv,
+    sensor_names: tuple[str, ...],
+    threshold_nm: float = 5.0,
+    action_name: str = "joint_pos",
+) -> torch.Tensor:
+    """COST (>= 0): relu(M - threshold)^2 [Nm^2], M = arm_bending_moment, the largest over
+    the physics substeps when the action term records it (moment_max), else at the end of
+    the step. The arm-strength check (2026-10-19) found 55-73 Nm at the shoulder when the arm
+    is trapped under the falling / rolling body (p99 7 Nm), past the printed shoulder mount
+    and likely the motor bearing. Logs the batch max (Metrics/arm_moment_nm_max) and mean."""
+    m = arm_bending_moment(env, sensor_names)
+    term = env.action_manager.get_term(action_name)
+    if getattr(term, "moment_max", None) is not None:
+        m = torch.maximum(m, term.moment_max)
+    env.extras["log"]["Metrics/arm_moment_nm_max"] = m.max()
+    env.extras["log"]["Metrics/arm_moment_nm_mean"] = m.mean()
+    return torch.nan_to_num(torch.square(torch.clamp(m - threshold_nm, min=0.0)), nan=0.0)
+
+
+def skill_residual_l2(env: ManagerBasedRlEnv, action_name: str = "joint_pos") -> torch.Tensor:
+    """COST (>= 0): |a|^2 of the residual action (stay on the feed-forward unless it
+    pays off)."""
+    return torch.sum(torch.square(env.action_manager.action), dim=1)
+
+
+def skill_residual_gain_curriculum(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    start: float,
+    end: float,
+    ramp_steps: int,
+    action_name: str = "joint_pos",
+) -> torch.Tensor:
+    """Curriculum: residual gain from ``start`` to ``end`` over ``ramp_steps`` env
+    steps (common_step_counter): the policy starts on the feed-forward alone and
+    gets its full authority gradually."""
+    term = env.action_manager.get_term(action_name)
+    x = min(1.0, env.common_step_counter / max(1, ramp_steps))
+    term.residual_gain = start + (end - start) * x
+    return torch.tensor(term.residual_gain)
+
+
+def qdd_bus_current(env: ManagerBasedRlEnv, asset: Entity, v_bus: float = 22.0) -> torch.Tensor:
+    """[B] motor bus current [A] now: electrical model of the robot repo's analysis/hop.py
+    (GIM6010-8: tau w + 1.5 R (tau / Kt)^2, GIM3510-8: tau w / 0.7 motoring, x 0.7
+    braking; / v_bus) on the applied joint torques and speeds. With envelope actuators
+    (QddMotorActuator) the env's randomised bus voltage and strength are used: I = P / V
+    and Kt x strength (a weaker motor draws more current for the same torque); v_bus is
+    the fallback."""
+    from mjlab_microduck.actuator.qdd_motor import KT_6010, R_PH_6010, QddMotorActuator
+
+    from mjlab_microduck.robot.qdd_biped_constants import ANKLE_6010
+
+    small = ("shoulder_pitch", "elbow") if ANKLE_6010 else ("ankle_pitch", "shoulder_pitch", "elbow")
+    cache = env.__dict__.setdefault("_qdd_ankle_mask", {})
+    if id(asset) not in cache:
+        cache[id(asset)] = torch.tensor(
+            # GIM3510-8: the arms (tasks/qdd_biped_arms.py) and the ankles unless QDD_ANKLE=GIM6010-8
+            [n.endswith(small) for n in asset.joint_names], device=env.device
+        )
+    ankle = cache[id(asset)]
+    tau = asset.data.qfrc_actuator
+    w = asset.data.joint_vel
+    act = next((a for a in asset.actuators if isinstance(a, QddMotorActuator) and a.v_bus is not None), None)
+    v = act.v_bus[:, 0] if act is not None else v_bus
+    kt = KT_6010 * act.strength if act is not None else KT_6010
+    p6010 = tau * w + 1.5 * R_PH_6010 * torch.square(tau / kt)
+    pm = tau * w
+    pank = torch.where(pm > 0, pm / 0.7, pm * 0.7)
+    return torch.nan_to_num(torch.where(ankle, pank, p6010).sum(dim=1) / v)
+
+
+class BusTrackingJointPositionAction(_JointAction):
+    """mjlab's joint position action that also records the motor bus current over the
+    physics substeps of each policy step (bus_max, and the largest 5 ms average bus5_max)
+    for skill_bus_current_cost: the end of the policy step alone samples 1 of the substeps
+    and misses the short peaks (foot strikes)."""
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        self._env_ref = env
+        dev = self.device
+        self.bus_max = torch.zeros(self.num_envs, device=dev)
+        self.bus5_max = torch.zeros(self.num_envs, device=dev)
+        self._bus_hist = torch.zeros(self.num_envs, max(1, round(0.005 / env.physics_dt)), device=dev)
+        self._bus_k = 0
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        super().reset(env_ids)
+        self._bus_hist[env_ids if env_ids is not None else slice(None)] = 0.0
+
+    def process_actions(self, actions: torch.Tensor):
+        super().process_actions(actions)
+        self.bus_max.zero_()
+        self.bus5_max.zero_()
+
+    def apply_actions(self) -> None:
+        i_bus = qdd_bus_current(self._env_ref, self._entity)
+        self.bus_max = torch.maximum(self.bus_max, i_bus)
+        self._bus_hist[:, self._bus_k % self._bus_hist.shape[1]] = i_bus
+        self._bus_k += 1
+        self.bus5_max = torch.maximum(self.bus5_max, self._bus_hist.mean(dim=1))
+        super().apply_actions()
+
+
+@_dataclass(kw_only=True)
+class BusTrackingJointPositionActionCfg(_JointPositionActionCfgBase):
+    def build(self, env: ManagerBasedRlEnv) -> BusTrackingJointPositionAction:
+        return BusTrackingJointPositionAction(self, env)
+
+
+def skill_bus_current_cost(
+    env: ManagerBasedRlEnv,
+    threshold_a: float = 20.0,
+    v_bus: float = 22.0,
+    action_name: str = "joint_pos",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    cap_a: float | None = None,
+) -> torch.Tensor:
+    """COST (>= 0): relu(I_bus - threshold)^2 [A^2] (the excess clipped at cap_a if given:
+    a bounded cost, so a gait that cannot avoid the peaks yet does not learn to stand still), I_bus = motor bus current
+    (qdd_bus_current), the largest over the physics substeps of this policy step when the
+    action is SkillReferenceJointPositionAction (it records every substep; the policy step
+    alone samples 1 of 4 and missed the short peaks), else at the end of the step. The
+    LM5069 hot-swap trips at 32-41 A for 4.7 ms: keep the hop well below."""
+    asset: Entity = env.scene[asset_cfg.name]
+    i_bus = qdd_bus_current(env, asset, v_bus)
+    term = env.action_manager.get_term(action_name)
+    if getattr(term, "bus_max", None) is not None:  # skill / get-up reference actions
+        i_bus = torch.maximum(i_bus, term.bus_max)
+    env.extras["log"]["Metrics/hop_bus_a_max"] = i_bus.max()
+    env.extras["log"]["Metrics/bus_a_mean_peak"] = i_bus.mean()
+    ex = torch.clamp(i_bus - threshold_a, min=0.0)
+    if cap_a is not None:
+        ex = torch.clamp(ex, max=cap_a)
+    return torch.nan_to_num(torch.square(ex), nan=0.0)
+
+
+def skill_bus_overcurrent(
+    env: ManagerBasedRlEnv,
+    limit_a: float = 32.0,
+    skip_s: float = 0.15,
+    action_name: str = "joint_pos",
+    limit_schedule: Optional[tuple] = None,
+) -> torch.Tensor:
+    """TERMINATION: the 5 ms average motor bus current (qdd_bus_current, largest over the
+    physics substeps of this policy step; SkillReferenceJointPositionAction only) exceeds
+    limit_a (LM5069 hot-swap: trips at 32-41 A for 4.7 ms -> the robot loses power). Not in
+    the first skip_s of an episode: the spawn (dropped from a few mm, or a reference state
+    with its speeds) draws 40-100 A for a step, which the robot never sees.
+    limit_schedule ((env_step, limit_a), ...): the limit from each env step on (lowered in
+    stages while a motion that starts far above it learns to draw less); overrides limit_a."""
+    term = env.action_manager.get_term(action_name)
+    if getattr(term, "bus5_max", None) is None:
+        return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    if limit_schedule:
+        step = env.common_step_counter
+        limit_a = [lim for s0, lim in limit_schedule if step >= s0][-1]
+        env.extras["log"]["Metrics/bus_limit_a"] = torch.tensor(float(limit_a))
+    settled = env.episode_length_buf * env.step_dt >= skip_s
+    return settled & (torch.nan_to_num(term.bus5_max) > limit_a)
+
+
+def skill_foot_clearance(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    target_m: float,
+    cap: float = 1.25,
+    command_name: str = "skill",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """REWARD in [0, cap] while both soles are off the floor in the flight window (scheduled
+    flight + landing window): height of the lowest point of both soles (corners of the
+    150 x 70 mm soles at the foot sites) above the floor / target_m (the table's planned
+    foot clearance). Pays for lifting the feet (CoM rise + tucking the legs), not for the
+    CoM alone (docs/qdd_skill.md, robot repo docs/jump-feasibility.md 10.)."""
+    from mjlab.sensor import ContactSensor
+
+    from mjlab_microduck.tasks.qdd_skill import FOOT_HALF_LENGTH_M, FOOT_HALF_WIDTH_M
+
+    sk = _qdd_skill(env, command_name)
+    asset: Entity = env.scene[asset_cfg.name]
+    sensor: ContactSensor = env.scene[sensor_name]
+    assert sensor.data.found is not None
+    z = sole_lowest_z(asset, asset_cfg.site_ids, FOOT_HALF_LENGTH_M, FOOT_HALF_WIDTH_M)  # [B]
+    airborne = (sensor.data.found > 0).sum(dim=1) == 0
+    on = airborne & sk.mask(sk.ref_air_window)
+    if on.any():
+        env.extras["log"]["Metrics/hop_foot_clear_cm"] = 100.0 * z[on].max()
+    r = torch.clamp(z / target_m, 0.0, cap) * on.float()
+    return torch.nan_to_num(r, nan=0.0)
+
+
+def sole_lowest_z(asset: Entity, site_ids, half_length: float, half_width: float) -> torch.Tensor:
+    """[B] world z of the lowest corner of the soles (rectangles half_length x half_width
+    centred at the foot sites, site x forward / y left), min over the feet."""
+    pos = asset.data.site_pos_w[:, site_ids, :]  # [B, F, 3]
+    q = asset.data.site_quat_w[:, site_ids, :]  # [B, F, 4] (w, x, y, z)
+    w, x, y, zq = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+    r20 = 2.0 * (x * zq - w * y)  # world z of the site x axis
+    r21 = 2.0 * (y * zq + w * x)  # world z of the site y axis
+    low = pos[..., 2] - torch.abs(r20) * half_length - torch.abs(r21) * half_width
+    return low.min(dim=1).values
+
+
+# ---------------------------------------------------------------------------
+# QDD biped with arms: arm swing reference while walking (tasks/qdd_biped_arms.py)
+# ---------------------------------------------------------------------------
+# OTL 2026-10-18: "歩行の腕の動かし方が不自然。肘を前方に曲げたほうがいい。何か
+# リファレンスを与えたほうがよい". Reference from the gait clock (unfarmable: it does
+# not follow what the legs actually do): elbows bent forward, each shoulder swings
+# against its own leg (the left arm is furthest back when the left foot lands,
+# phi = swing_fraction), amplitude ~ the commanded forward speed (signed: walking
+# backwards reverses the swing), at rest the default pose.
+
+
+def qdd_arm_swing_target(
+    env: ManagerBasedRlEnv,
+    shoulder0: float,
+    elbow0: float,
+    amp_max: float,
+    v_full: float,
+    elbow_amp: float = 0.0,
+    command_name: str = "twist",
+    gait_name: str = "gait",
+) -> torch.Tensor:
+    """[B, 4] reference (l_shoulder_pitch, l_elbow, r_shoulder_pitch, r_elbow) [rad].
+    Shoulder + = back. elbow_amp bends the elbow more while that arm is forward."""
+    gait = _qdd_gait(env, gait_name)
+    twist = env.command_manager.get_command(command_name)
+    sf = gait.cfg.swing_fraction
+    amp = amp_max * torch.clamp(twist[:, 0] / v_full, -1.0, 1.0) * gait.active.float()
+    c = torch.cos(2.0 * math.pi * (gait.phase[:, 0] - sf))  # +1 when the left foot lands
+    sh_l = shoulder0 + amp * c
+    sh_r = shoulder0 - amp * c
+    k = elbow_amp / max(amp_max, 1e-6)
+    el_l = elbow0 + k * torch.clamp(-(sh_l - shoulder0), min=0.0)
+    el_r = elbow0 + k * torch.clamp(-(sh_r - shoulder0), min=0.0)
+    return torch.stack((sh_l, el_l, sh_r, el_r), dim=1)
+
+
+def qdd_arm_swing_tracking(
+    env: ManagerBasedRlEnv,
+    std: float,
+    shoulder0: float,
+    elbow0: float,
+    amp_max: float,
+    v_full: float,
+    elbow_amp: float = 0.0,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    joint_names: tuple = ("l_shoulder_pitch", "l_elbow", "r_shoulder_pitch", "r_elbow"),
+    command_name: str = "twist",
+    gait_name: str = "gait",
+) -> torch.Tensor:
+    """REWARD in [0, 1]: exp(-mean((q_arm - target)^2) / std^2), target qdd_arm_swing_target."""
+    asset = env.scene[asset_cfg.name]
+    cache = env.__dict__.setdefault("_qdd_arm_ids", {})
+    if id(asset) not in cache:
+        cache[id(asset)] = [asset.joint_names.index(n) for n in joint_names]
+    q = asset.data.joint_pos[:, cache[id(asset)]]
+    tgt = qdd_arm_swing_target(env, shoulder0, elbow0, amp_max, v_full, elbow_amp, command_name, gait_name)
+    return torch.exp(-torch.mean(torch.square(q - tgt), dim=1) / std**2)
+
+
+# =============================================================================
+# Get-up as a residual on the found open-loop motion (Mjlab-Getup-Supine-QddBipedArms,
+# OTL 2026-10-19: keep training the supine get-up; prone rolls over to supine first).
+# arms4/5_getup learned the get-up from scratch with the demo as a reward only and
+# never stood from a real fall, while the found joint-target sequence alone stands
+# from 29/32 supine falls (scripts/qdd_getup_search, speed limits on). Here the
+# policy only corrects that sequence.
+# =============================================================================
+
+
+class GetupReferenceJointPositionAction(_JointAction):
+    """Joint position target = the found get-up's open-loop target at the episode's
+    clock + scale x action (residual). The reference (demo npz ref_keys / ref_durs_s /
+    ref_prep_s, scripts/qdd_getup_search/export_arms_demo.py): from the pose the episode
+    starts in, ramp to ref_keys[0] in ref_prep_s, then key to key, then hold
+    ref_keys[-1] (standing). Clock at reset (reset_from_getup_states' index):
+    path states start at their demo frame (and ramp from the demo's own first
+    pose), standing starts after the end, every other start at 0.
+
+    ``roll_path`` (the chained get-up): a roll from the front onto the back
+    (scripts/qdd_getup_search/export_roll_ref.py) plays first for lying starts on
+    the front (reset_from_getup_states.prone, path states excepted): their clock
+    starts at -roll length, the roll ramps from the start pose to its first key in
+    its own prep, and the get-up then ramps from the roll's last key."""
+
+    cfg: "GetupReferenceJointPositionActionCfg"
+
+    def __init__(self, cfg: "GetupReferenceJointPositionActionCfg", env: ManagerBasedRlEnv):
+        super().__init__(cfg=cfg, env=env)
+        dd = np.load(cfg.demo_path)
+        names = [str(n) for n in dd["joint_names"]]
+        order = [names.index(n) for n in self._target_names]
+        dev = self.device
+        f = lambda a: torch.tensor(np.asarray(a, dtype=np.float32), device=dev)  # noqa: E731
+        self.keys = f(dd["ref_keys"][:, order])  # [K, J]
+        durs = np.asarray(dd["ref_durs_s"], dtype=np.float64)
+        self.prep = float(dd["ref_prep_s"])
+        self.t_keys = f(self.prep + np.r_[0.0, np.cumsum(durs)])  # time of each key
+        self.durs = f(np.maximum(durs, 1e-6))
+        self.t_end = float(self.t_keys[-1])
+        self.frame_dt = 0.02  # demo npz rows (export_arms_demo.FRAME_DT)
+        self.demo_q0 = f(dd["qpos"][0, 7:][order])
+        self._env_ref = env
+        self._pdt = env.physics_dt
+        self.t = torch.zeros(self.num_envs, device=dev)  # seconds on the reference
+        self.q_start = self._entity.data.default_joint_pos[:, self._target_ids].clone()
+        self.residual_gain = float(cfg.residual_gain)
+        self.zero_residual = bool(cfg.zero_residual)
+        self.t_roll = 0.0  # length of the roll stage (0 = no roll stage)
+        if cfg.roll_path:
+            rr = np.load(cfg.roll_path)
+            rn = [str(n) for n in rr["joint_names"]]
+            ro = [rn.index(n) for n in self._target_names]
+            self.roll_keys = f(rr["ref_keys"][:, ro])
+            rd = np.asarray(rr["ref_durs_s"], dtype=np.float64)
+            self.roll_prep = float(rr["ref_prep_s"])
+            self.roll_t_keys = f(self.roll_prep + np.r_[0.0, np.cumsum(rd)])
+            self.roll_durs = f(np.maximum(rd, 1e-6))
+            self.t_roll = float(self.roll_t_keys[-1])
+            self.q_roll = self.q_start.clone()  # pose the roll ramps from
+        # motor bus current over the physics substeps of the policy step (skill_bus_current_cost /
+        # skill_bus_overcurrent): largest value, and largest 5 ms average
+        self.bus_max = torch.zeros(self.num_envs, device=dev)
+        self.bus5_max = torch.zeros(self.num_envs, device=dev)
+        self._bus_hist = torch.zeros(self.num_envs, max(1, round(0.005 / self._pdt)), device=dev)
+        self._bus_k = 0
+        # arm joint load (arm_joint_moment_cost): largest bending moment over the substeps
+        self.moment_max = torch.zeros(self.num_envs, device=dev) if cfg.moment_sensors else None
+
+    @staticmethod
+    def _keyed(t, q_start, keys, t_keys, durs, prep):
+        a = torch.clamp(t / prep, 0.0, 1.0).unsqueeze(1)
+        ramp = q_start + a * (keys[0] - q_start)
+        j = torch.clamp(torch.searchsorted(t_keys, t.contiguous(), right=True) - 1, 0, len(durs) - 1)
+        b = torch.clamp((t - t_keys[j]) / durs[j], 0.0, 1.0).unsqueeze(1)
+        seg = keys[j] + b * (keys[j + 1] - keys[j])
+        out = torch.where((t < prep).unsqueeze(1), ramp, seg)
+        return torch.where((t >= t_keys[-1]).unsqueeze(1), keys[-1].expand_as(out), out)
+
+    @property
+    def total_s(self) -> float:
+        """Length of the whole reference from a start on the front (roll + get-up)."""
+        return self.t_roll + self.t_end
+
+    def phase(self) -> torch.Tensor:
+        """[B] 0..1 along the whole reference (1 = its end, standing)."""
+        return torch.clamp((self.t + self.t_roll) / self.total_s, 0.0, 1.0)
+
+    def reference(self, t: torch.Tensor, q_start: torch.Tensor) -> torch.Tensor:
+        """[B, J] open-loop target at time t [B] for envs starting at q_start [B, J]
+        (t < 0: the roll stage, from self.q_roll)."""
+        out = self._keyed(t, q_start, self.keys, self.t_keys, self.durs, self.prep)
+        if self.t_roll > 0:
+            tr = (t + self.t_roll).clamp(min=0.0)
+            roll = self._keyed(tr, self.q_roll, self.roll_keys, self.roll_t_keys, self.roll_durs, self.roll_prep)
+            out = torch.where((t < 0).unsqueeze(1), roll, out)
+        return out
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        super().reset(env_ids)
+        if env_ids is None or isinstance(env_ids, slice):
+            env_ids = torch.arange(self.num_envs, device=self.device)
+        term = self._env_ref.event_manager.get_term_cfg(self.cfg.event_name).func
+        assert isinstance(term, reset_from_getup_states)
+        idx = term.index[env_ids]
+        standing = idx < 0
+        i = idx.clamp(min=0)
+        path = term.is_path[i] & ~standing
+        t0 = torch.where(path, term.demo_frame[i].clamp(min=0).float() * self.frame_dt, 0.0)
+        q = self._entity.data.joint_pos[env_ids][:, self._target_ids]
+        q_start = torch.where(path.unsqueeze(1), self.demo_q0.expand_as(q), q)
+        if self.t_roll > 0:
+            roll = term.prone[i] & ~term.is_path[i] & ~standing
+            t0 = torch.where(roll, -self.t_roll, t0)
+            self.q_roll[env_ids] = q
+            q_start = torch.where(roll.unsqueeze(1), self.roll_keys[-1].expand_as(q), q_start)
+        self.t[env_ids] = torch.where(standing, self.t_end, t0)
+        self.q_start[env_ids] = q_start
+        self._bus_hist[env_ids] = 0.0
+
+    def process_actions(self, actions: torch.Tensor):
+        self._raw_actions[:] = actions
+        self.bus_max.zero_()
+        self.bus5_max.zero_()
+        if self.moment_max is not None:
+            self.moment_max.zero_()
+
+    def apply_actions(self) -> None:
+        # bus current of the physics step just taken
+        i_bus = qdd_bus_current(self._env_ref, self._entity)
+        if self.moment_max is not None:
+            m = arm_bending_moment(self._env_ref, self.cfg.moment_sensors)
+            self.moment_max = torch.maximum(self.moment_max, m)
+        self.bus_max = torch.maximum(self.bus_max, i_bus)
+        self._bus_hist[:, self._bus_k % self._bus_hist.shape[1]] = i_bus
+        self._bus_k += 1
+        self.bus5_max = torch.maximum(self.bus5_max, self._bus_hist.mean(dim=1))
+        ref = self.reference(self.t, self.q_start)
+        a = torch.zeros_like(self._raw_actions) if self.zero_residual else self._raw_actions
+        target = ref + a * (self._scale * self.residual_gain)
+        self._processed_actions = target
+        encoder_bias = self._entity.data.encoder_bias[:, self._target_ids]
+        self._entity.set_joint_position_target(target - encoder_bias, joint_ids=self._target_ids)
+        self.t += self._pdt
+
+
+@_dataclass(kw_only=True)
+class GetupReferenceJointPositionActionCfg(_JointPositionActionCfgBase):
+    demo_path: str = ""
+    event_name: str = "reset_getup"
+    residual_gain: float = 1.0
+    zero_residual: bool = False  # play the found motion alone (validation)
+    roll_path: str = ""  # chained get-up: roll onto the back first from the front
+    moment_sensors: tuple[str, ...] = ()  # torque sensors at the arm joints: track the peak per policy step
+
+    def build(self, env: ManagerBasedRlEnv) -> GetupReferenceJointPositionAction:
+        return GetupReferenceJointPositionAction(self, env)
+
+
+def getup_ref_phase(env: ManagerBasedRlEnv, action_name: str = "joint_pos") -> torch.Tensor:
+    """OBS [B, 2]: where the get-up reference is, s = (clock + roll length) / (roll +
+    get-up length) (0..1, 1 after the end = standing; no roll stage: clock / length):
+    [sin(pi s), cos(pi s)]. The robot's controller runs the same
+    clock (it plays the reference)."""
+    term = env.action_manager.get_term(action_name)
+    assert isinstance(term, GetupReferenceJointPositionAction)
+    s = term.phase()
+    return torch.stack([torch.sin(math.pi * s), torch.cos(math.pi * s)], dim=1)
+
+
+def qdd_install_bus_limiter(env: ManagerBasedRlEnv, env_ids, limit_a: float = 45.0, asset_name: str = "robot") -> None:
+    """STARTUP EVENT: install the software bus current limiter on the robot
+    (actuator/qdd_motor.install_bus_current_limiter): every substep the hip / knee
+    torques are scaled so the predicted motor bus current stays <= limit_a."""
+    from mjlab_microduck.actuator.qdd_motor import install_bus_current_limiter
+
+    install_bus_current_limiter(env.scene[asset_name], limit_a)
+
+
+# =============================================================================
+# QDD biped "Real" walking tasks (tasks/qdd_biped_real.py, 2026-12-27): what the
+# assembled robot does between the policy and the joints, at the 5 ms physics step
+# =============================================================================
+
+
+def randomize_qdd_flex_gains(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor | None,
+    kp_range: tuple[float, float],
+    stiffness_range: tuple[float, float],
+    soft_joints: str,
+    soft_factor_range: tuple[float, float],
+    backlash_rad_range: tuple[float, float],
+    joint_spread: float = 0.15,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> None:
+    """RESET EVENT: driver kp in series with the leg's flex, quasi-static.
+
+    The encoder sits on the motor side of the flex (printed parts, bearings), so the
+    joint yields by tau / k beyond what the encoder shows. Eliminating the motor angle
+    from tau = kp (q* - q_motor), q_motor = q + tau / k gives tau = kp_eff (q* - q) with
+    kp_eff = kp / (1 + kp / k): no stiff spring state, so the 5 ms step stays stable.
+    k per env log-uniform in ``stiffness_range`` [Nm/rad] (joints matching ``soft_joints``
+    times ``soft_factor_range``), +-``joint_spread`` per joint. ``backlash_rad_range``:
+    half the gear play. The encoder's share (tau / k + play) is added to the joint_pos
+    observation by qdd_measured_joint_pos."""
+    from mjlab_microduck.actuator.qdd_motor import QddMotorActuator
+
+    asset: Entity = env.scene[asset_cfg.name]
+    dev, nj = env.device, asset.num_joints
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=dev)
+    st = asset.__dict__.get("_qdd_flex")
+    if st is None:
+        soft = torch.tensor([re.fullmatch(soft_joints, n) is not None for n in asset.joint_names], device=dev)
+        st = {
+            "k": torch.full((env.num_envs, nj), 1.0e6, device=dev),
+            "play": torch.zeros(env.num_envs, nj, device=dev),
+            "soft": soft,
+        }
+        asset.__dict__["_qdd_flex"] = st
+    n = len(env_ids)
+
+    def uni(lo_hi, cols):
+        return torch.empty(n, cols, device=dev).uniform_(*lo_hi)
+
+    k = torch.exp(uni((math.log(stiffness_range[0]), math.log(stiffness_range[1])), 1))
+    k = k * uni((1.0 - joint_spread, 1.0 + joint_spread), nj)
+    k = torch.where(st["soft"], k * uni(soft_factor_range, 1), k)
+    st["k"][env_ids] = k
+    st["play"][env_ids] = uni(backlash_rad_range, nj)
+    for act in asset.actuators:
+        if not isinstance(act, QddMotorActuator):
+            continue
+        assert act.default_stiffness is not None and act.stiffness is not None
+        kp = act.default_stiffness[env_ids] * uni(kp_range, act.default_stiffness.shape[1])
+        act.stiffness[env_ids] = kp / (1.0 + kp / k[:, act.target_ids])
+
+
+class QddRealJointPositionAction(BusTrackingJointPositionAction):
+    """The robot controller's joint command and state path on top of the bus current
+    tracking: the target ramps linearly from the last policy output to the new one over
+    the policy step (robot.toml target_ramp_ticks), and the encoder readings of every
+    physics substep are kept for the observation (qdd_measured_joint_pos / _vel)."""
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        n, nj, dev = self.num_envs, self._entity.num_joints, self.device
+        self._dec = int(env.cfg.decimation)
+        self._prev_target = torch.zeros_like(self._processed_actions)
+        self._fresh = torch.ones(n, dtype=torch.bool, device=dev)  # no step since the reset
+        self._sub = 0
+        self._q_hist = torch.zeros(n, self._dec, nj, device=dev)
+        self._dq_hist = torch.zeros(n, self._dec, nj, device=dev)
+        # gravity direction as the controller estimates it (cfg.gravity_filter_kp)
+        self._up = torch.zeros(n, 3, device=dev)
+        self._v_prev = torch.zeros(n, 3, device=dev)
+        self._mahony_kp = torch.zeros(n, 1, device=dev)
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        super().reset(env_ids)
+        i = env_ids if env_ids is not None else slice(None)
+        self._fresh[i] = True
+        if self.cfg.gravity_filter_kp is not None:
+            lo, hi = self.cfg.gravity_filter_kp
+            self._mahony_kp[i] = lo + (hi - lo) * torch.rand_like(self._mahony_kp[i])
+
+    def _filter_gravity(self) -> None:
+        """One step of the controller's Mahony filter (mochi_core estimator.rs) on the torso's
+        own acceleration: accelerations count as tilt, and dropping the samples outside
+        0.5-1.5 g (foot strikes) leaves a bias of 2-6 deg while walking (sim bridge, 2026-12-27)."""
+        data = self._entity.data
+        true_up = -data.projected_gravity_b
+        v = data.root_link_lin_vel_w
+        dt = self._env_ref.physics_dt
+        acc_w = (v - self._v_prev) / dt
+        acc_w[:, 2] += 9.81
+        self._v_prev = v.clone()
+        a = quat_apply_inverse(data.root_link_quat_w, acc_w)
+        n = torch.linalg.norm(a, dim=1, keepdim=True)
+        near_g = (n > 0.5 * 9.81) & (n < 1.5 * 9.81)
+        e = torch.linalg.cross(a / n.clamp(min=1e-3), self._up)
+        w = data.root_link_ang_vel_b + torch.where(near_g, self._mahony_kp * e, torch.zeros_like(e))
+        up = self._up + torch.linalg.cross(self._up, w) * dt
+        up = up / torch.linalg.norm(up, dim=1, keepdim=True).clamp(min=1e-3)
+        self._up = torch.nan_to_num(torch.where(self._fresh[:, None], true_up, up))
+
+    def measured_gravity(self) -> torch.Tensor:
+        return torch.where(self._fresh[:, None], self._entity.data.projected_gravity_b, -self._up)
+
+    def _encoder(self) -> torch.Tensor:
+        """Motor-side joint angle: q + 0 deg error + flex + gear play."""
+        data = self._entity.data
+        q = data.joint_pos_biased
+        st = self._entity.__dict__.get("_qdd_flex")
+        if st is None:
+            return q
+        tau = torch.nan_to_num(data.qfrc_actuator)
+        return q + tau / st["k"] + st["play"] * torch.tanh(tau / 0.15)
+
+    def process_actions(self, actions: torch.Tensor):
+        prev = self._processed_actions
+        super().process_actions(actions)
+        self._prev_target = torch.where(self._fresh[:, None], self._processed_actions, prev)
+        self._sub = 0
+
+    def apply_actions(self) -> None:
+        q, dq = self._encoder(), self._entity.data.joint_vel
+        if self.cfg.gravity_filter_kp is not None:
+            self._filter_gravity()
+        i = min(self._sub, self._dec - 1)
+        self._q_hist[:, i] = q
+        self._dq_hist[:, i] = dq
+        goal = self._processed_actions
+        self._processed_actions = self._prev_target + (goal - self._prev_target) * ((i + 1) / self._dec)
+        super().apply_actions()
+        self._processed_actions = goal
+        self._sub += 1
+        self._fresh[:] = False
+
+    def measured_pos(self) -> torch.Tensor:
+        """The last reading before the observation: one physics step old."""
+        return torch.where(self._fresh[:, None], self._encoder(), self._q_hist[:, -1])
+
+    def measured_vel(self) -> torch.Tensor:
+        """Mean over the policy step (robot.toml joint_vel_avg_ticks), one step old."""
+        return torch.where(self._fresh[:, None], self._entity.data.joint_vel, self._dq_hist.mean(dim=1))
+
+
+@_dataclass(kw_only=True)
+class QddRealJointPositionActionCfg(_JointPositionActionCfgBase):
+    gravity_filter_kp: tuple[float, float] | None = None  # 1/s, per env: the controller's Mahony kp
+
+    def build(self, env: ManagerBasedRlEnv) -> QddRealJointPositionAction:
+        return QddRealJointPositionAction(self, env)
+
+
+def qdd_measured_joint_pos(env: ManagerBasedRlEnv, action_name: str = "joint_pos") -> torch.Tensor:
+    """OBS: encoder angle - default pose, as the controller sees it (QddRealJointPositionAction)."""
+    term = env.action_manager.get_term(action_name)
+    assert isinstance(term, QddRealJointPositionAction)
+    return term.measured_pos() - term._entity.data.default_joint_pos
+
+
+def qdd_measured_joint_vel(env: ManagerBasedRlEnv, action_name: str = "joint_pos") -> torch.Tensor:
+    """OBS: joint velocity averaged like the controller does (QddRealJointPositionAction)."""
+    term = env.action_manager.get_term(action_name)
+    assert isinstance(term, QddRealJointPositionAction)
+    return term.measured_vel()
+
+
+def qdd_estimated_gravity(
+    env: ManagerBasedRlEnv, max_angle_deg: float = 0.0, action_name: str = "joint_pos"
+) -> torch.Tensor:
+    """OBS: projected gravity from the controller's filter (gravity_filter_kp), with the IMU
+    misalignment of projected_gravity_imu_misaligned."""
+    term = env.action_manager.get_term(action_name)
+    assert isinstance(term, QddRealJointPositionAction) and term.cfg.gravity_filter_kp is not None
+    return quat_apply(_imu_misalignment_quat(env, math.radians(max_angle_deg)), term.measured_gravity())
+
+
+def height_scan_blurred(env: ManagerBasedRlEnv, sensor_name: str, noise_m: float) -> torch.Tensor:
+    """CRITIC OBS: mjlab height_scan + uniform noise. On the plane the scan hardly varies;
+    the noise keeps the critic's observation normaliser from shrinking to a few mm, so the
+    same critic can be resumed on rough ground."""
+    from mjlab.envs import mdp as envs_mdp
+
+    h = envs_mdp.height_scan(env, sensor_name=sensor_name)
+    return h + torch.empty_like(h).uniform_(-noise_m, noise_m)
+
+
+class DirectionalVelocityCommand(VelocityCommandCommandOnly):
+    """Twist command with single-axis shares: forward, backward, sideways, turning in
+    place (the rest: uniform over the whole range). Uniform sampling alone hardly ever
+    asks for one axis, and the policies trained on it never learned the weak ones."""
+
+    cfg: "DirectionalVelocityCommandCfg"
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        super()._resample_command(env_ids)
+        c, n, dev = self.cfg, len(env_ids), self.device
+        if n == 0:
+            return
+        r = torch.rand(n, device=dev)
+        r = torch.where(self.is_standing_env[env_ids], torch.full_like(r, 2.0), r)
+        edges = np.cumsum([c.rel_axis_forward, c.rel_axis_backward, c.rel_axis_lateral, c.rel_axis_turn])
+        assert edges[-1] <= 1.0
+        kind = torch.bucketize(r, torch.tensor(edges, device=dev, dtype=r.dtype), right=True)
+        u = torch.rand(n, device=dev)
+        sign = torch.where(torch.rand(n, device=dev) < 0.5, -1.0, 1.0)
+
+        def mag(lo_hi):
+            return lo_hi[0] + (lo_hi[1] - lo_hi[0]) * u
+
+        cmd = self.vel_command_b[env_ids]
+        zero = torch.zeros_like(u)
+        for i, new in enumerate(
+            (
+                (mag(c.axis_forward), zero, zero),
+                (-mag(c.axis_backward), zero, zero),
+                (zero, sign * mag(c.axis_lateral), zero),
+                (zero, zero, sign * mag(c.axis_turn)),
+            )
+        ):
+            cmd = torch.where((kind == i)[:, None], torch.stack(new, dim=1), cmd)
+        self.vel_command_b[env_ids] = cmd
+        self.vel_command_w[env_ids] = cmd
+        self.is_world_env[env_ids] &= kind >= 4  # single-axis commands stay in the torso frame
+
+
+@_dataclass(kw_only=True)
+class DirectionalVelocityCommandCfg(VelocityCommandCommandOnlyCfg):
+    rel_axis_forward: float = 0.0
+    rel_axis_backward: float = 0.0
+    rel_axis_lateral: float = 0.0
+    rel_axis_turn: float = 0.0
+    axis_forward: tuple[float, float] = (0.1, 0.5)  # m/s
+    axis_backward: tuple[float, float] = (0.1, 0.3)
+    axis_lateral: tuple[float, float] = (0.08, 0.2)
+    axis_turn: tuple[float, float] = (0.25, 1.0)  # rad/s
+
+    def build(self, env: ManagerBasedRlEnv) -> DirectionalVelocityCommand:
+        return DirectionalVelocityCommand(self, env)
+
+
+class qdd_command_follow:
+    """REWARD in [0, 1]: share of the commanded velocity that the torso follows, v.c / |c|^2
+    clipped, v = heading-frame velocity averaged over about one stride (EMA ``tau_s``).
+    ``axis``: "lin" (vx, vy) or "ang" (wz); 0 when that part of the command is below
+    ``min_cmd``. Standing still pays 0 for every moving command and each cm/s in the asked
+    direction pays the same, unlike the Gaussian kernels: exp(-(0.2 / 0.25)^2) = 53 % for
+    ignoring a 0.2 m/s sideways command, where every rough policy up to rough_p settled."""
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+        self.v = torch.zeros(env.num_envs, 3, device=env.device)
+        self.last_cmd = torch.zeros(env.num_envs, 3, device=env.device)
+        self.sum = torch.zeros(env.num_envs, device=env.device)
+        self.count = torch.zeros(env.num_envs, device=env.device)
+
+    def __call__(
+        self,
+        env: ManagerBasedRlEnv,
+        axis: str,
+        command_name: str = "twist",
+        tau_s: float = 0.4,
+        min_cmd: float = 0.05,
+        asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    ) -> torch.Tensor:
+        asset: Entity = env.scene[asset_cfg.name]
+        cmd = env.command_manager.get_command(command_name)
+        assert cmd is not None
+        yaw_q = yaw_quat(asset.data.root_link_quat_w)
+        lin = quat_apply_inverse(yaw_q, asset.data.root_link_lin_vel_w)
+        v = torch.cat((lin[:, :2], asset.data.root_link_ang_vel_w[:, 2:3]), dim=1)
+        self.v += (env.step_dt / tau_s) * (torch.nan_to_num(v) - self.v)
+        c = cmd[:, :2] if axis == "lin" else cmd[:, 2:3]
+        e = self.v[:, :2] if axis == "lin" else self.v[:, 2:3]
+        c2 = torch.square(c).sum(dim=1)
+        on = c2 > min_cmd**2
+        share = torch.where(on, (e * c).sum(dim=1) / c2.clamp(min=1e-6), torch.zeros_like(c2)).clamp(0.0, 1.0)
+        self.sum += share
+        self.count += on.float()
+        if on.any():
+            env.extras["log"][f"Metrics/follow_{axis}"] = share[on].mean()
+        return share
+
+    def episode_mean(self) -> torch.Tensor:
+        """Mean share over this episode's moving steps (1 when it never had to move)."""
+        return torch.where(self.count > 0, self.sum / self.count.clamp(min=1.0), torch.ones_like(self.sum))
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        i = env_ids if env_ids is not None else slice(None)
+        self.v[i] = 0.0
+        self.sum[i] = 0.0
+        self.count[i] = 0.0
+
+
+def qdd_terrain_levels_follow(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    reward_names: tuple[str, ...] = ("follow_lin", "follow_ang"),
+    min_follow: float = 0.6,
+    min_episode_frac: float = 0.95,
+) -> dict[str, torch.Tensor]:
+    """CURRICULUM: per reset env, one terrain row up after a whole episode without a fall in
+    which it followed at least ``min_follow`` of its commands (qdd_command_follow), one row
+    down after a fall. qdd_terrain_levels_survival's 0.2 m/s error bar let a robot that
+    ignores every command up to 0.2 m/s climb by standing still."""
+    terrain = env.scene.terrain
+    assert terrain is not None and terrain.cfg.terrain_generator is not None
+    if len(env_ids) > 0:
+        failed = env.termination_manager.terminated[env_ids]
+        full = env.episode_length_buf[env_ids].float() >= min_episode_frac * env.max_episode_length
+        ok = torch.ones_like(full)
+        for name in reward_names:
+            term = env.reward_manager.get_term_cfg(name).func
+            ok &= term.episode_mean()[env_ids] >= min_follow
+        terrain.update_env_origins(env_ids, ~failed & full & ok, failed)
+    levels = terrain.terrain_levels.float()
+    out = {"mean": levels.mean(), "max": levels.max()}
+    for i, name in enumerate(terrain.cfg.terrain_generator.sub_terrains.keys()):
+        mask = terrain.terrain_types == i
+        if mask.any():
+            out[name] = levels[mask].mean()
+    return out

@@ -264,6 +264,43 @@ def run_export(task_id: str, cfg: ExportConfig) -> ExportResult:
     runner.export_policy_to_onnx(path, filename)
 
     metadata = get_base_metadata(runner.env.unwrapped, run_path=cfg.checkpoint_file)
+    if task_id in ("Mjlab-Velocity-Flat-QddBipedArms", "Mjlab-Velocity-Rough-QddBipedArms"):
+        from mjlab_microduck.tasks.qdd_biped_arms import arms_policy_io_onnx_metadata
+
+        metadata.update(arms_policy_io_onnx_metadata(task_id))
+    elif task_id in ("Mjlab-Skill-Hop-QddBipedArms", "Mjlab-Skill-Hop-ArmSwing-QddBipedArms"):
+        from mjlab_microduck.tasks.qdd_biped_arms import arms_policy_io_onnx_metadata
+
+        skill = runner.env.unwrapped.command_manager.get_term("skill")
+        metadata.update(arms_policy_io_onnx_metadata(task_id, skill.spec))
+    elif task_id in ("Mjlab-Velocity-Flat-QddBiped", "Mjlab-Velocity-Rough-QddBiped"):
+        # Real-robot I/O contract (robot/qdd_biped/policy_io.json) + its sha256.
+        # The rough-terrain policy has the same contract (same actor obs).
+        from mjlab_microduck.tasks.qdd_biped_velocity_env_cfg import policy_io_onnx_metadata
+
+        metadata.update(policy_io_onnx_metadata())
+    elif task_id == "Mjlab-Getup-Chain-QddBipedArms":
+        from mjlab_microduck.tasks.qdd_biped_arms import getup_chain_arms_policy_io_onnx_metadata
+
+        metadata.update(getup_chain_arms_policy_io_onnx_metadata())
+    elif task_id == "Mjlab-Getup-Supine-QddBipedArms":
+        from mjlab_microduck.tasks.qdd_biped_arms import getup_supine_arms_policy_io_onnx_metadata
+
+        metadata.update(getup_supine_arms_policy_io_onnx_metadata())
+    elif task_id == "Mjlab-Getup-QddBipedArms":
+        from mjlab_microduck.tasks.qdd_biped_arms import getup_arms_policy_io_onnx_metadata
+
+        metadata.update(getup_arms_policy_io_onnx_metadata())
+    elif task_id == "Mjlab-Getup-QddBiped":
+        from mjlab_microduck.tasks.qdd_biped_getup_env_cfg import getup_policy_io_onnx_metadata
+
+        metadata.update(getup_policy_io_onnx_metadata())
+    elif task_id.startswith("Mjlab-Skill-"):
+        # Skill policy: its own policy_io (skill clock, zero command) + the skill spec.
+        from mjlab_microduck.tasks.qdd_biped_skill_env_cfg import skill_onnx_metadata
+
+        skill = runner.env.unwrapped.command_manager.get_term("skill")
+        metadata.update(skill_onnx_metadata(skill.spec))
     attach_metadata_to_onnx(onnx_path, metadata)
 
     print(f"Written {onnx_path}")
