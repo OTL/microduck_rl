@@ -259,6 +259,12 @@ Never launch a long run without one.
   redundant-looking `torch==` pin makes the routing a no-op), and the pin must
   stay `==`, since the CUDA index carries newer builds than PyPI (a `>=`
   silently dragged torch 2.9.1 → 2.13.0).
+- **mujoco_warp 3.8.1 loses foot contacts on box and height-field ground** (box-box
+  goes through its GJK code: 1 contact where the plane gives 2-4, sometimes none).
+  The QDD rough policies trained on it learned to stand still. Box terrain needs
+  `cfg.sim.mujoco.disableflags = ("nativeccd",)` (exact, tested in
+  `tests/test_qdd_real.py`); height fields stay wrong with it, don't use them for
+  box feet. Check any new terrain by running a policy that walks on the plane.
 - Physics-aligned limits: a 25 cm robot tumbles at 3.5–5.5 rad/s NATURALLY —
   don't impose human-scale speed intuitions via caps; put anti-violence
   pressure on impacts and thrash (|a_z|, action_rate, support gates), not on

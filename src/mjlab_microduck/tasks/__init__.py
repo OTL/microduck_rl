@@ -644,6 +644,7 @@ from .qdd_biped_real import (
     FLAT_REAL_TASK_ID as _QDD_FLAT_REAL_TASK_ID,
     IMU_EXPERIMENT_NAME as _QDD_REAL_IMU_EXPERIMENT,
     ROUGH_ITERATIONS as _QDD_ROUGH_REAL_ITERATIONS,
+    ROUGH_RUN_NAME as _QDD_ROUGH_REAL_RUN_NAME,
     ROUGH_REAL_IMU_TASK_ID as _QDD_ROUGH_REAL_IMU_TASK_ID,
     ROUGH_REAL_TASK_ID as _QDD_ROUGH_REAL_TASK_ID,
     make_qdd_biped_flat_real_env_cfg,
@@ -690,7 +691,7 @@ register_mjlab_task(
     env_cfg=make_qdd_biped_rough_real_env_cfg(),
     play_env_cfg=make_qdd_biped_rough_real_env_cfg(play=True),
     rl_cfg=_arms_rl(
-        QddBipedRlCfg, experiment_name=_QDD_REAL_EXPERIMENT, run_name="rough", max_iterations=_QDD_ROUGH_REAL_ITERATIONS
+        QddBipedRlCfg, experiment_name=_QDD_REAL_EXPERIMENT, run_name=_QDD_ROUGH_REAL_RUN_NAME, max_iterations=_QDD_ROUGH_REAL_ITERATIONS
     ),
     runner_cls=QddRoughRealOnPolicyRunner,
 )
@@ -708,7 +709,7 @@ register_mjlab_task(
     env_cfg=make_qdd_biped_rough_real_imu_env_cfg(),
     play_env_cfg=make_qdd_biped_rough_real_imu_env_cfg(play=True),
     rl_cfg=_arms_rl(
-        QddBipedRlCfg, experiment_name=_QDD_REAL_IMU_EXPERIMENT, run_name="rough", max_iterations=_QDD_ROUGH_REAL_ITERATIONS
+        QddBipedRlCfg, experiment_name=_QDD_REAL_IMU_EXPERIMENT, run_name=_QDD_ROUGH_REAL_RUN_NAME, max_iterations=_QDD_ROUGH_REAL_ITERATIONS
     ),
     runner_cls=QddRoughRealImuOnPolicyRunner,
 )

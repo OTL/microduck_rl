@@ -176,3 +176,66 @@ def test_imu_variant_estimates_gravity_like_the_controller():
         assert (term.measured_gravity()[:, 0] - before).max() < -0.03 + spin
     finally:
         env.close()
+
+
+def test_box_ground_gives_the_contacts_of_the_plane():
+    """mujoco_warp loses corners of a tilted foot on a box unless nativeccd is disabled; with
+    that every rough policy learned to stand still (2026-12-28)."""
+    import mujoco
+    import mujoco_warp as mjw
+    import numpy as np
+
+    cfg = load_env_cfg(R.ROUGH_REAL_TASK_ID)
+    assert "nativeccd" in cfg.sim.mujoco.disableflags
+    assert set(cfg.scene.terrain.terrain_generator.sub_terrains) == {"flat", "boards", "ramps", "stairs", "grid"}
+    grounds = {
+        "plane": '<geom type="plane" size="0 0 1"/>',
+        "box": '<geom type="box" size="2.5 2.5 .5" pos="0 0 -.5"/>',
+    }
+    rng = np.random.default_rng(1)
+    poses = []
+    for _ in range(100):
+        quat, rot = np.zeros(4), np.zeros(9)
+        mujoco.mju_euler2Quat(quat, np.radians([rng.normal(0, 2), rng.normal(0, 3), rng.uniform(-180, 180)]), "XYZ")
+        mujoco.mju_quat2Mat(rot, quat)
+        corners = np.array([[x, y, z] for x in (-0.075, 0.075) for y in (-0.035, 0.035) for z in (-0.01, 0.01)])
+        low = (corners @ rot.reshape(3, 3).T)[:, 2].min()
+        poses.append([*rng.uniform(-1, 1, 2), -low - rng.uniform(1e-4, 2e-3), *quat])
+    acc, counts = {}, {}
+    for name, ground in grounds.items():
+        m = mujoco.MjModel.from_xml_string(
+            f"<mujoco><worldbody>{ground}<body><freejoint/>"
+            '<geom type="box" size=".075 .035 .01" mass="8"/></body></worldbody></mujoco>'
+        )
+        cfg.sim.mujoco.apply(m)
+        d = mjw.make_data(m, nworld=len(poses), nconmax=30, njmax=120)
+        d.qpos.assign(np.array(poses, dtype=np.float32))
+        mjw.forward(mjw.put_model(m), d)
+        n = int(d.nacon.numpy()[0])
+        counts[name] = np.bincount(d.contact.worldid.numpy()[:n], minlength=len(poses))
+        acc[name] = d.qacc.numpy()
+    assert (counts["box"] == counts["plane"]).all()
+    assert np.abs(acc["box"] - acc["plane"]).max() < 0.01 * np.abs(acc["plane"]).max()
+
+
+def test_ramps_have_no_steps():
+    """The ramps meet at their ends: scanned along x, the ground never jumps."""
+    import mujoco
+    import numpy as np
+
+    from mjlab_microduck.tasks.qdd_box_terrains import BoxRampsTerrainCfg
+
+    spec = mujoco.MjSpec()
+    spec.worldbody.add_body(name="terrain")
+    out = BoxRampsTerrainCfg(size=(5.0, 5.0), slope_deg_range=(0.0, 10.0)).function(1.0, spec, None)
+    m = spec.compile()
+    d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+    geom = np.zeros(1, dtype=np.int32)
+    z = [
+        2.0 - mujoco.mj_ray(m, d, np.array([x, 2.5, 2.0]), np.array([0, 0, -1.0]), None, 1, -1, geom)
+        for x in np.arange(0.01, 4.99, 0.01)
+    ]
+    assert np.abs(np.diff(z)).max() < 0.003  # 1 cm at 10 deg rises 1.8 mm
+    assert max(z) == pytest.approx(out.origin[2], abs=2e-3) == pytest.approx(0.6 * np.tan(np.radians(10)), abs=2e-3)
+    assert min(z) == pytest.approx(0.0, abs=2e-3)

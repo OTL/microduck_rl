@@ -44,10 +44,12 @@ from mjlab_microduck.robot import qdd_biped_constants as rc
 from mjlab_microduck.tasks import mdp as microduck_mdp
 from mjlab_microduck.tasks import qdd_biped_arms as A
 from mjlab_microduck.tasks.qdd_biped_velocity_env_cfg import NUM_STEPS_PER_ENV
+from mjlab_microduck.tasks.qdd_box_terrains import qdd_box_terrains_cfg
 
 FLAT_REAL_TASK_ID = "Mjlab-Velocity-Flat-QddBipedArmsReal"
 ROUGH_REAL_TASK_ID = "Mjlab-Velocity-Rough-QddBipedArmsReal"
 EXPERIMENT_NAME = "qdd_biped_walk_real"  # both tasks: rough resumes flat
+ROUGH_RUN_NAME = "rough_box"  # ("rough": the runs of 2026-12-27 with broken contacts, do not resume)
 FLAT_REAL_IMU_TASK_ID = "Mjlab-Velocity-Flat-QddBipedArmsRealImu"
 ROUGH_REAL_IMU_TASK_ID = "Mjlab-Velocity-Rough-QddBipedArmsRealImu"
 IMU_EXPERIMENT_NAME = "qdd_biped_walk_real_imu"
@@ -240,18 +242,18 @@ def _rewards(cfg: ManagerBasedRlEnvCfg, kind: str) -> None:
 
 
 def _make(kind: str, play: bool, imu: bool = False) -> ManagerBasedRlEnvCfg:
-    from mjlab_microduck.tasks.qdd_biped_rough_env_cfg import FEET_FLAT_WEIGHT_ROUGH, make_qdd_biped_rough_env_cfg
+    from mjlab_microduck.tasks import qdd_biped_rough_env_cfg as rough
     from mjlab_microduck.tasks.qdd_biped_velocity_env_cfg import make_qdd_biped_velocity_env_cfg
 
     # Flat = the rough task on a plane: the same sensors, so the same critic inputs.
-    cfg = make_qdd_biped_rough_env_cfg(play=play)
+    cfg = rough.make_qdd_biped_rough_env_cfg(play=play)
     if kind == "flat":
         flat = make_qdd_biped_velocity_env_cfg(play=play)
         cfg.scene.terrain = flat.scene.terrain
         cfg.sim = flat.sim
         cfg.events["reset_base"] = flat.events["reset_base"]
         cfg.rewards["feet_flat"].weight = flat.rewards["feet_flat"].weight
-        assert cfg.rewards["feet_flat"].weight < FEET_FLAT_WEIGHT_ROUGH
+        assert cfg.rewards["feet_flat"].weight < rough.FEET_FLAT_WEIGHT_ROUGH
         cfg.curriculum.pop("terrain_levels", None)
         scan = cfg.observations["critic"].terms["height_scan"]
         cfg.observations["critic"].terms["height_scan"] = ObservationTermCfg(
@@ -259,7 +261,18 @@ def _make(kind: str, play: bool, imu: bool = False) -> ManagerBasedRlEnvCfg:
             params={**scan.params, "noise_m": FLAT_SCAN_NOISE_M},
             scale=scan.scale,
         )
-    elif not play:
+    else:
+        old = cfg.scene.terrain.terrain_generator
+        cfg.scene.terrain.terrain_generator = qdd_box_terrains_cfg(rough.TERRAIN_PATCH_SIZE, old.num_rows)
+        cfg.scene.terrain.terrain_generator.difficulty_range = old.difficulty_range
+        # Without this flag mujoco_warp finds box-box contacts with its GJK code, which loses
+        # corners of a slightly tilted foot (1 contact for 2-4, sometimes none): the walking
+        # policy then falls on a flat box, and training on it ended in standing still.
+        cfg.sim.mujoco.disableflags = (*cfg.sim.mujoco.disableflags, "nativeccd")
+        # mjlab builds its buffers from the compiled pose, the robot at the world origin: there it
+        # may be inside a grid tile or a stair (seen: 165 contacts)
+        cfg.sim.nconmax = 250
+    if kind == "rough" and not play:
         cfg.curriculum["terrain_levels"] = CurriculumTermCfg(
             func=microduck_mdp.qdd_terrain_levels_follow, params={"min_follow": MIN_FOLLOW_TO_CLIMB}
         )
