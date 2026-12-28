@@ -48,7 +48,8 @@ def test_robot_and_signals(task_env):
                 {True: R.ARM_KP}.get(arm, 20.0 if small else 40.0 if "pitch" in n or "knee" in n else 30.0)
             )
         lags = act.cfg.delay_min_lag * m.opt.timestep, act.cfg.delay_max_lag * m.opt.timestep
-        assert lags == pytest.approx(S.COMMAND_DELAY_S, abs=m.opt.timestep)
+        want = S.COMMAND_DELAY_S if task == S.GETUP_REAL_TASK_ID else S.JUMP_COMMAND_DELAY_S
+        assert lags == pytest.approx(want, abs=m.opt.timestep)
     # the get-up leans on its hands: no simulated stop where the robot has none
     getup = task == S.GETUP_REAL_TASK_ID
     want = R.ARM_FREE_RANGE if getup else {"shoulder_pitch": R.SHOULDER_FORWARD, "elbow": 0.0}
@@ -165,3 +166,40 @@ def test_legs_are_the_remade_ones():
         ids = [g for g in range(m.ngeom) if m.geom_bodyid[g] == m.body(f"{side}_thigh").id and m.geom_pos[g][1] != 0]
         assert len(ids) == 3 and np.allclose(m.geom_pos[ids, 1], y * 0.023, atol=1e-6)
         assert abs(m.joint(f"{side}_hip_pitch").range[1] - np.radians(35)) < 1e-6
+
+
+def test_jump_starts_in_the_walking_pose_with_the_controllers_signals():
+    """Run 1 (2026-12-28) jumped in mjlab only: robo lessons L188 / L189."""
+    cfg = S.make_qdd_biped_jump_real_env_cfg()
+    dt = cfg.sim.mujoco.timestep
+    legs = cfg.scene.entities["robot"].articulation.actuators[0]
+    assert legs.delay_min_lag * dt >= 0.01 and legs.delay_max_lag * dt >= 0.02
+    cfg.scene.num_envs = 32
+    cfg.commands["skill"].start_pose_scale = (1.0, 1.0)
+    cfg.commands["skill"].start_pose_noise = 0.0
+    env = ManagerBasedRlEnv(cfg, device="cpu")
+    try:
+        env.reset()
+        sk = env.command_manager.get_term("skill")
+        first, knee = sk.k0 == 0, env.scene["robot"].joint_names.index("l_knee")
+        assert first.any() and (~first).any()
+        assert torch.allclose(sk.entry_offset[first, knee], torch.tensor(S.JUMP_START_OFFSET[r".*_knee"]))
+        assert (sk.entry_offset[~first] == 0).all()
+        act = env.action_manager.get_term("joint_pos")
+        a = torch.ones(32, 14)
+        env.step(a)
+        j = list(act._target_names).index("l_knee")
+        early = act._processed_actions[first, j]
+        assert (early < 0.7854 - 0.2).all()  # still near the walking pose
+        g = env.observation_manager.compute()["actor"][:, 3:6]
+        assert (g[first, 2] < -0.98).all()
+        # 0.4 s on, the walking pose is gone from the targets
+        for _ in range(45):
+            env.step(torch.zeros(32, 14))
+        k = sk.step_index
+        same = first & (k >= 45)
+        assert same.any()
+        ref = act.ref_q[act._index() - 1 - act._dec][:, j]  # (the skill clock is a step on already)
+        assert torch.allclose(act._processed_actions[same, j], ref[same], atol=1e-3)
+    finally:
+        env.close()

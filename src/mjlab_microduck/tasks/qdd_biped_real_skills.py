@@ -15,7 +15,8 @@ What changes against qdd_biped_arms.py (the constants are qdd_biped_real.py's):
     the encoders show the motor side, one physics step old, velocities averaged over 20 ms;
   - joint zeros off by up to 0.03 rad, torso mass / CoM as in the walking tasks, and the
     legs remade on 2026-12-28 (R.LEG_INERTIALS) within LEG_MASS_RANGE.
-There is no target ramp: the controller ramps only walking targets.
+The jump since its second run also has the controller's gravity filter, a longer delay, the residual's
+ramp over the policy step and the entry from the walking pose (JUMP_* below).
 
 The get-up's references are new too (scripts/qdd_getup_search/real_cem.py, searched on this
 robot): chain4's kip from the back needs torque the lowered gains do not give, and its roll the
@@ -48,6 +49,14 @@ GETUP_REAL_EXPERIMENT = "qdd_getup_real"
 JUMP_REAL_EXPERIMENT = "qdd_jump_real"
 
 COMMAND_DELAY_S = (0.006, 0.012)  # Pi -> CAN 6 ms + driver loop 2.3 ms, with some margin
+# The jump's policy runs at 100 Hz and feels all of the loop: + encoders 4 ms old, up to a 4 ms control
+# tick, and the lag of the flex. With 6-12 ms run 1 (2026-12-28) jumped here but pitched at 13 Hz in
+# the robo repo's simulation and tripped its shake watch.
+JUMP_COMMAND_DELAY_S = (0.010, 0.022)
+JUMP_ENTRY_FADE_S = 0.4  # robot.toml [skills] entry_fade_s
+# where walk_rough_a1 stands, from the jump's pose (robo skill_check.py, 2026-12-28)
+JUMP_START_OFFSET = {r".*_hip_pitch": 0.23, r".*_knee": -0.40, r".*_ankle_pitch": 0.155}  # rad
+JUMP_ACTION_RATE_SCALE = 2.0
 # The controller's lower limits of the arms: no mechanical stop there (R.ARM_FREE_RANGE), so a
 # hand that is leaned on can push the arm beyond; 0.2 rad further is a joint-limit fault.
 ARM_LOWER = {r".*_shoulder_pitch": R.SHOULDER_FORWARD, r".*_elbow": 0.0}  # rad
@@ -59,12 +68,14 @@ GETUP_KIND_PROBS = {"push": 0.2, "stride": 0.2, "drop": 0.2, "crouch": 0.1, "pat
 LEG_MASS_RANGE = (0.95, 1.1)  # thigh and shank around R.LEG_INERTIALS: printed parts, screws, spare wire
 
 
-def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, free_arms: bool = False) -> None:
+def _real_robot(
+    cfg: ManagerBasedRlEnvCfg, play: bool, free_arms: bool = False, delay_s: tuple = COMMAND_DELAY_S
+) -> None:
     robot = cfg.scene.entities["robot"]
     dt = cfg.sim.mujoco.timestep
-    lo, hi = (int(round(s / dt)) for s in COMMAND_DELAY_S)
+    lo, hi = (int(round(s / dt)) for s in delay_s)
     if play:
-        lo = hi = int(round(sum(COMMAND_DELAY_S) / 2 / dt))
+        lo = hi = int(round(sum(delay_s) / 2 / dt))
     acts = []
     arm_joint_kd = R.ARM_KD
     for a in robot.articulation.actuators:
@@ -164,8 +175,20 @@ def make_qdd_biped_getup_real_env_cfg(play: bool = False) -> ManagerBasedRlEnvCf
 
 def make_qdd_biped_jump_real_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     cfg = A.make_qdd_biped_jump_armswing_env_cfg(play=play)
-    _real_robot(cfg, play)
+    _real_robot(cfg, play, delay_s=JUMP_COMMAND_DELAY_S)
     _real_signals(cfg, microduck_mdp.QddRealSkillReferenceActionCfg)
+    act = cfg.actions["joint_pos"]
+    act.residual_ramp = True
+    act.gravity_filter_kp = (1.0, 1.0) if play else R.GRAVITY_FILTER_KP
+    act.entry_fade_s = JUMP_ENTRY_FADE_S
+    g = cfg.observations["actor"].terms["projected_gravity"]
+    g.func = microduck_mdp.qdd_estimated_gravity
+    g.params = {"max_angle_deg": g.params.get("max_angle_deg", 0.0)}
+    sk = cfg.commands["skill"]
+    sk.start_pose_offset = dict(JUMP_START_OFFSET)
+    if play:
+        (sk.start_pose_scale, sk.start_pose_noise) = ((1.0, 1.0), 0.0)
+    cfg.rewards["action_rate_l2"].weight *= JUMP_ACTION_RATE_SCALE
     if not play:
         # the 32 A of the first jump tasks was the old hot-swap trip; it is 48.5 A now
         # (robo PR #49) and the controller limits at 42 A

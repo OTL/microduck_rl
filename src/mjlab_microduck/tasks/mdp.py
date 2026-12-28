@@ -8951,6 +8951,10 @@ class SkillClockCommand(CommandTerm):
 
         ids, _ = self.asset.find_joints(QDD_JOINT_NAMES, preserve_order=True)
         self.joint_ids = torch.tensor(ids, dtype=torch.long, device=dev)
+        # the walking pose the skill is entered from (cfg.start_pose_offset): joint offset from
+        # the skill's own pose at the start, per env (0 for the RSI starts); the reference
+        # action fades it out (entry_fade_s)
+        self.entry_offset = torch.zeros(self.num_envs, self.asset.num_joints, device=dev)
 
     # --- clock -----------------------------------------------------------------
     @property
@@ -9017,6 +9021,8 @@ class SkillClockCommand(CommandTerm):
                 pick = torch.where(foc, pf, pick)
             k0 = torch.where(use, pick, k0)
         self.k0[env_ids] = k0
+        if self.cfg.start_pose_offset:
+            self._start_in_walking_pose(env_ids, k0 == 0)
         rsi = env_ids[k0 > 0]
         if len(rsi) == 0:
             return
@@ -9037,8 +9043,55 @@ class SkillClockCommand(CommandTerm):
         asset.write_root_state_to_sim(root, env_ids=rsi)
 
 
+    def _start_in_walking_pose(self, env_ids: torch.Tensor, first: torch.Tensor) -> None:
+        self.entry_offset[env_ids] = 0.0
+        env_ids = env_ids[first]
+        n = len(env_ids)
+        if n == 0:
+            return
+        from mjlab.utils.lab_api.math import quat_from_euler_xyz, quat_mul, yaw_quat
+
+        asset, names = self.asset, list(self.asset.joint_names)
+        lo, hi = self.cfg.start_pose_scale
+        off = torch.zeros(n, len(names), device=self.device)
+        for pat, x in self.cfg.start_pose_offset.items():
+            cols = [k for k, nm in enumerate(names) if re.fullmatch(pat, nm)]
+            assert cols, pat
+            off[:, cols] = x
+        off *= lo + (hi - lo) * torch.rand(n, 1, device=self.device)
+        off += self.cfg.start_pose_noise * (2.0 * torch.rand_like(off) - 1.0)
+        self.entry_offset[env_ids] = off
+        q0 = asset.data.joint_pos[env_ids].clone()
+        q = q0 + off
+        asset.write_joint_state_to_sim(q, torch.zeros_like(q), env_ids=env_ids)
+        # torso: soles flat (mean of both legs), and up by what the straighter legs are longer
+        col = {k: [names.index(f"{s}_{k}") for s in "lr"] for k in ("hip_pitch", "knee", "ankle_pitch")}
+
+        def legs(x):
+            hip, knee = x[:, col["hip_pitch"]], x[:, col["knee"]]
+            return (torch.cos(hip) + torch.cos(hip + knee)).mean(dim=1)
+
+        pitch = -sum(off[:, c].mean(dim=1) for c in col.values())
+        root = torch.zeros(n, 13, device=self.device)
+        # (link poses are stale during a reset: the height comes from the reference, like the RSI's)
+        root[:, 0:2] = asset.data.root_link_pos_w[env_ids, 0:2]
+        root[:, 2] = self.rsi_height[0] + self.cfg.rsi_height_offset
+        root[:, 2] += self.cfg.leg_segment_m * (legs(q) - legs(q0))
+        z = torch.zeros_like(pitch)
+        root[:, 3:7] = quat_mul(
+            yaw_quat(asset.data.root_link_quat_w[env_ids]), quat_from_euler_xyz(z, pitch, z)
+        )
+        asset.write_root_state_to_sim(root, env_ids=env_ids)
+
+
 @_dataclass(kw_only=True)
 class SkillClockCommandCfg(CommandTermCfg):
+    # joint regex -> rad: where the walking policy stands, relative to the skill's pose. Starts at
+    # step 0 are there (x start_pose_scale + noise), like on the robot.
+    start_pose_offset: Optional[dict] = None
+    start_pose_scale: tuple[float, float] = (0.0, 1.2)
+    start_pose_noise: float = 0.04  # rad
+    leg_segment_m: float = 0.13  # thigh / shank length
     resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)  # reset only
     spec_text: str = ""  # validated skill JSON (qdd_skill.load_spec_text)
     spec_source: str = "<cfg>"
@@ -10308,29 +10361,66 @@ class QddRealGetupReferenceActionCfg(GetupReferenceJointPositionActionCfg):
 
 class QddRealSkillReferenceAction(QddEncoderSignals, SkillReferenceJointPositionAction):
     """The skill's reference table + residual, with the encoder readings of the
-    controller (QddEncoderSignals) kept for the observation."""
+    controller (QddEncoderSignals) kept for the observation. Like the controller since
+    2026-12-28 (robo L188 / L189): the residual ramps over the policy step
+    (cfg.residual_ramp), the gravity is its filter's (cfg.gravity_filter_kp) and the walking pose
+    the skill starts in fades out over cfg.entry_fade_s (SkillClockCommand.entry_offset)."""
 
     def __init__(self, cfg, env: ManagerBasedRlEnv):
         super().__init__(cfg, env)
         self._init_encoder(env)
+        self._prev_raw = torch.zeros_like(self._raw_actions)
+        n, dev = self.num_envs, self.device
+        self._fresh = torch.ones(n, dtype=torch.bool, device=dev)
+        self._up = torch.zeros(n, 3, device=dev)
+        self._v_prev = torch.zeros(n, 3, device=dev)
+        self._mahony_kp = torch.zeros(n, 1, device=dev)
+
+    _filter_gravity = QddRealJointPositionAction._filter_gravity
+    measured_gravity = QddRealJointPositionAction.measured_gravity
 
     def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
         super().reset(env_ids)
         self._reset_encoder(env_ids)
+        i = env_ids if env_ids is not None else slice(None)
+        self._prev_raw[i] = 0.0
+        self._fresh[i] = True
+        if self.cfg.gravity_filter_kp is not None:
+            lo, hi = self.cfg.gravity_filter_kp
+            self._mahony_kp[i] = lo + (hi - lo) * torch.rand_like(self._mahony_kp[i])
+
+    def process_actions(self, actions: torch.Tensor):
+        self._prev_raw = torch.where(self._fresh[:, None], torch.zeros_like(actions), self._raw_actions.clone())
+        super().process_actions(actions)
 
     def apply_actions(self) -> None:
         self._record_encoder()
+        if self.cfg.gravity_filter_kp is not None:
+            self._filter_gravity()
         i = self._index()
+        raw = self._raw_actions
+        if self.cfg.residual_ramp:
+            w = min(1.0, (self._sub + 1) / self._dec)
+            self._raw_actions = self._prev_raw + w * (raw - self._prev_raw)
         super().apply_actions()
+        self._raw_actions = raw
+        if self.cfg.entry_fade_s > 0.0:
+            u = (i.float() * self._env_ref.physics_dt / self.cfg.entry_fade_s).clamp(0.0, 1.0)
+            off = _qdd_skill(self._env_ref, self.cfg.command_name).entry_offset[:, self._target_ids]
+            self._processed_actions = self._processed_actions + (1.0 - u * u * (3.0 - 2.0 * u))[:, None] * off
         self._clamp_target()
         st = self._entity.__dict__.get("_qdd_flex")
         if st is not None:  # the torque feed-forward works against the same flex as kp
             tau = self.ref_tau[i] * st["gain"][:, self._target_ids]
             self._entity.set_joint_effort_target(tau, joint_ids=self._target_ids)
+        self._fresh[:] = False
 
 
 @_dataclass(kw_only=True)
 class QddRealSkillReferenceActionCfg(SkillReferenceJointPositionActionCfg):
+    residual_ramp: bool = False
+    gravity_filter_kp: Optional[tuple[float, float]] = None  # 1/s, per env: the controller's Mahony kp
+    entry_fade_s: float = 0.0
     target_lower: Optional[dict] = None  # joint regex -> lower limit of the targets [rad]
 
     def build(self, env: ManagerBasedRlEnv) -> QddRealSkillReferenceAction:
@@ -10357,7 +10447,8 @@ def qdd_estimated_gravity(
     """OBS: projected gravity from the controller's filter (gravity_filter_kp), with the IMU
     misalignment of projected_gravity_imu_misaligned."""
     term = env.action_manager.get_term(action_name)
-    assert isinstance(term, QddRealJointPositionAction) and term.cfg.gravity_filter_kp is not None
+    assert isinstance(term, (QddRealJointPositionAction, QddRealSkillReferenceAction))
+    assert term.cfg.gravity_filter_kp is not None
     return quat_apply(_imu_misalignment_quat(env, math.radians(max_angle_deg)), term.measured_gravity())
 
 
