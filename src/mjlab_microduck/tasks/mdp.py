@@ -8354,7 +8354,6 @@ class reset_from_getup_states:
         path_frontier_s: float | None = None,  # round-4 form of frontiers={"path": ...}
         path_band_s: float = 0.5,
         supine_only: bool = False,  # no lying-on-the-front starts (the supine get-up task)
-        clamp_joints: bool = False,  # joint positions inside the robot's (narrower) joint limits
         asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
     ) -> None:
         if env_ids is None:
@@ -8399,9 +8398,6 @@ class reset_from_getup_states:
         quat = torch.where(standing.unsqueeze(1), q_yaw, quat)
         z = torch.where(standing, stand_z, z)
         joint_pos = torch.where(standing.unsqueeze(1), default_q, joint_pos)
-        if clamp_joints:
-            lim = asset.data.joint_pos_limits[env_ids]
-            joint_pos = torch.clamp(joint_pos, lim[..., 0], lim[..., 1])
 
         root = torch.zeros(num, 13, device=dev)
         root[:, :3] = env.scene.env_origins[env_ids]
@@ -9895,7 +9891,9 @@ class GetupReferenceJointPositionAction(_JointAction):
     (scripts/qdd_getup_search/export_roll_ref.py) plays first for lying starts on
     the front (reset_from_getup_states.prone, path states excepted): their clock
     starts at -roll length, the roll ramps from the start pose to its first key in
-    its own prep, and the get-up then ramps from the roll's last key."""
+    its own prep, and the get-up then ramps from the roll's last key.
+    ``roll_start_face`` "supine": the other way round, a get-up from the front with a roll
+    for starts on the back."""
 
     cfg: "GetupReferenceJointPositionActionCfg"
 
@@ -9984,7 +9982,8 @@ class GetupReferenceJointPositionAction(_JointAction):
         q = self._entity.data.joint_pos[env_ids][:, self._target_ids]
         q_start = torch.where(path.unsqueeze(1), self.demo_q0.expand_as(q), q)
         if self.t_roll > 0:
-            roll = term.prone[i] & ~term.is_path[i] & ~standing
+            face = term.prone[i] if self.cfg.roll_start_face == "prone" else ~term.prone[i]
+            roll = face & ~term.is_path[i] & ~standing
             t0 = torch.where(roll, -self.t_roll, t0)
             self.q_roll[env_ids] = q
             q_start = torch.where(roll.unsqueeze(1), self.roll_keys[-1].expand_as(q), q_start)
@@ -10024,7 +10023,8 @@ class GetupReferenceJointPositionActionCfg(_JointPositionActionCfgBase):
     event_name: str = "reset_getup"
     residual_gain: float = 1.0
     zero_residual: bool = False  # play the found motion alone (validation)
-    roll_path: str = ""  # chained get-up: roll onto the back first from the front
+    roll_path: str = ""  # chained get-up: roll onto the other face first ...
+    roll_start_face: str = "prone"  # ... when lying on this face at the start
     moment_sensors: tuple[str, ...] = ()  # torque sensors at the arm joints: track the peak per policy step
 
     def build(self, env: ManagerBasedRlEnv) -> GetupReferenceJointPositionAction:
@@ -10140,6 +10140,7 @@ class QddEncoderSignals:
         self._enc_q = torch.zeros(n, nj, device=dev)
         self._enc_k = 0
         self._enc_count = torch.zeros(n, device=dev)  # readings since the reset
+        self._target_lim: torch.Tensor | None = None
 
     def _reset_encoder(self, env_ids: torch.Tensor | slice | None) -> None:
         i = env_ids if env_ids is not None else slice(None)
@@ -10164,8 +10165,15 @@ class QddEncoderSignals:
         return torch.where(fresh, self._entity.data.joint_vel, self._enc_dq.sum(dim=1) / n)
 
     def _clamp_target(self) -> None:
-        """The controller clips every position target to the joint limits (robot.toml)."""
-        lim = self._entity.data.joint_pos_limits[:, self._target_ids]
+        """The controller clips every position target to the joint limits (robot.toml): the
+        simulated ones, except where cfg.target_lower says otherwise."""
+        if self._target_lim is None:
+            lim = self._entity.data.joint_pos_limits[:, self._target_ids].clone()
+            for pat, lo in (self.cfg.target_lower or {}).items():
+                cols = [k for k, n in enumerate(self._target_names) if re.fullmatch(pat, n)]
+                lim[:, cols, 0] = lo
+            self._target_lim = lim
+        lim = self._target_lim
         self._processed_actions = torch.clamp(self._processed_actions, lim[..., 0], lim[..., 1])
         bias = self._entity.data.encoder_bias[:, self._target_ids]
         self._entity.set_joint_position_target(self._processed_actions - bias, joint_ids=self._target_ids)
@@ -10292,6 +10300,8 @@ class QddRealGetupReferenceAction(QddEncoderSignals, GetupReferenceJointPosition
 
 @_dataclass(kw_only=True)
 class QddRealGetupReferenceActionCfg(GetupReferenceJointPositionActionCfg):
+    target_lower: Optional[dict] = None  # joint regex -> lower limit of the targets [rad]
+
     def build(self, env: ManagerBasedRlEnv) -> QddRealGetupReferenceAction:
         return QddRealGetupReferenceAction(self, env)
 
@@ -10321,6 +10331,8 @@ class QddRealSkillReferenceAction(QddEncoderSignals, SkillReferenceJointPosition
 
 @_dataclass(kw_only=True)
 class QddRealSkillReferenceActionCfg(SkillReferenceJointPositionActionCfg):
+    target_lower: Optional[dict] = None  # joint regex -> lower limit of the targets [rad]
+
     def build(self, env: ManagerBasedRlEnv) -> QddRealSkillReferenceAction:
         return QddRealSkillReferenceAction(self, env)
 
@@ -10347,6 +10359,35 @@ def qdd_estimated_gravity(
     term = env.action_manager.get_term(action_name)
     assert isinstance(term, QddRealJointPositionAction) and term.cfg.gravity_filter_kp is not None
     return quat_apply(_imu_misalignment_quat(env, math.radians(max_angle_deg)), term.measured_gravity())
+
+
+def _past_lower(env: ManagerBasedRlEnv, limits: dict, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    """[B, K] rad beyond the lower limits (joint regex -> rad), 0 inside."""
+    asset: Entity = env.scene[asset_cfg.name]
+    q = asset.data.joint_pos
+    out = [lo - q[:, k] for k, n in enumerate(asset.joint_names) for p, lo in limits.items() if re.fullmatch(p, n)]
+    return torch.stack(out, dim=1).clamp(min=0.0)
+
+
+def joints_past_lower_cost(
+    env: ManagerBasedRlEnv, limits: dict, asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG
+) -> torch.Tensor:
+    """COST >= 0 (negative weight): summed rad beyond the lower limits, for joints that have a
+    limit in the controller but no mechanical stop."""
+    return torch.nan_to_num(_past_lower(env, limits, asset_cfg).sum(dim=1))
+
+
+def joints_past_lower(
+    env: ManagerBasedRlEnv,
+    limits: dict,
+    margin: float,
+    from_step: int = 0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """TERMINATION: a joint more than ``margin`` beyond its lower limit (the controller's
+    joint-limit fault), once the env has done ``from_step`` steps."""
+    past = _past_lower(env, limits, asset_cfg).max(dim=1).values > margin
+    return past if env.common_step_counter >= from_step else torch.zeros_like(past)
 
 
 def height_scan_blurred(env: ManagerBasedRlEnv, sensor_name: str, noise_m: float) -> torch.Tensor:

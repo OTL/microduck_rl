@@ -1,5 +1,6 @@
 """The get-up and the jump on the assembled robot (tasks/qdd_biped_real_skills.py)."""
 
+import numpy as np
 import pytest
 import torch
 
@@ -48,8 +49,11 @@ def test_robot_and_signals(task_env):
             )
         lags = act.cfg.delay_min_lag * m.opt.timestep, act.cfg.delay_max_lag * m.opt.timestep
         assert lags == pytest.approx(S.COMMAND_DELAY_S, abs=m.opt.timestep)
-    for n in ("l_shoulder_pitch", "r_shoulder_pitch"):
-        assert m.joint(f"robot/{n}").range[0] == pytest.approx(R.SHOULDER_FORWARD)
+    # the get-up leans on its hands: no simulated stop where the robot has none
+    getup = task == S.GETUP_REAL_TASK_ID
+    want = R.ARM_FREE_RANGE if getup else {"shoulder_pitch": R.SHOULDER_FORWARD, "elbow": 0.0}
+    for n in rc.QDD_ARM_JOINT_NAMES:
+        assert m.joint(f"robot/{n}").range[0] == pytest.approx(want[n[2:]])
     assert robot.__dict__["_bus_limiter_installed"]
 
 
@@ -57,19 +61,15 @@ def test_steps_with_controller_side_readings(task_env):
     _, env = task_env
     env.reset()
     term, robot = env.action_manager.get_term("joint_pos"), env.scene["robot"]
-    lim = robot.data.joint_pos_limits
     vel = []
     orig = robot.set_joint_position_target
     h = term._enc_dq.shape[1]
     assert h * env.physics_dt == pytest.approx(0.02)
 
     def spy(target, joint_ids=None):
-        t = target + robot.data.encoder_bias
-        assert (t >= lim[..., 0] - 1e-5).all() or not seen_real[0]
         vel.append(robot.data.joint_vel.clone())
         return orig(target, joint_ids=joint_ids)
 
-    seen_real = [False]
     robot.set_joint_position_target = spy
     try:
         for k in range(4):
@@ -78,6 +78,10 @@ def test_steps_with_controller_side_readings(task_env):
         robot.set_joint_position_target = orig
     obs = out[0]["actor"]
     assert torch.isfinite(obs).all() and torch.isfinite(out[1]).all()
+    lim = term._target_lim
+    for k, n in enumerate(term.target_names):
+        if n in rc.QDD_ARM_JOINT_NAMES:
+            assert lim[0, k, 0] == pytest.approx(0.0 if n.endswith("elbow") else R.SHOULDER_FORWARD)
     assert (term._processed_actions >= lim[..., 0] - 1e-5).all() and (term._processed_actions <= lim[..., 1] + 1e-5).all()
     keep = (term._enc_count >= h) & ~env.reset_buf
     assert keep.any()
@@ -88,9 +92,52 @@ def test_steps_with_controller_side_readings(task_env):
     assert 0.0 < err.abs().max() < 0.4
 
 
-def test_lying_starts_are_inside_the_joint_limits():
+def test_getup_library_and_references():
+    """Falls inside the controller's limits; the references too, the roll for starts on the back."""
+    lib = np.load(rc.QDD_GETUP_REAL_STATES_NPZ)
+    names = [str(n) for n in lib["joint_names"]]
+    arms = [names.index(n) for n in rc.QDD_ARM_JOINT_NAMES]
+    lo = np.array([0.0 if n.endswith("elbow") else R.SHOULDER_FORWARD for n in rc.QDD_ARM_JOINT_NAMES])
+    falls = lib["demo_frame"] < 0
+    assert (lib["joint_pos"][falls][:, arms] >= lo - 1e-6).all()
+    assert lib["remain_s"][~falls].max() > 3.0
+    for path in (rc.QDD_GETUP_REAL_DEMO_NPZ, rc.QDD_GETUP_REAL_ROLL_NPZ):
+        f = np.load(path)
+        order = [[str(n) for n in f["joint_names"]].index(n) for n in rc.QDD_ARM_JOINT_NAMES]
+        assert (f["ref_keys"][:, order] >= lo - 1e-6).all()
+    ref = S.build_getup_real_policy_io()["reference"]
+    assert ref["roll"]["start_face"] == "supine"
+    assert len(ref["keys_rad"]) == len(ref["durs_s"]) + 1
+
+
+def test_the_roll_is_for_starts_on_the_back():
     cfg = load_env_cfg(S.GETUP_REAL_TASK_ID)
-    assert cfg.events["reset_getup"].params["clamp_joints"] is True
+    cfg.scene.num_envs = 64
+    cfg.events["reset_getup"].params["standing_prob"] = 0.0
+    env = ManagerBasedRlEnv(cfg=cfg, device="cpu")
+    env.reset()
+    term = env.action_manager.get_term("joint_pos")
+    ev = env.event_manager.get_term_cfg("reset_getup").func
+    fall = ~ev.is_path[ev.index]
+    prone = ev.prone[ev.index]
+    assert (fall & prone).any() and (fall & ~prone).any()
+    assert torch.allclose(term.t[fall & ~prone], torch.tensor(-term.t_roll))
+    assert (term.t[fall & prone] == 0).all()
+    env.close()
+
+
+def test_arm_limit_fault():
+    from types import SimpleNamespace
+
+    from mjlab_microduck.tasks import mdp
+
+    q = torch.tensor([[-1.3, 0.1], [-1.5, 0.0], [-1.65, 0.0], [0.0, -0.25]])
+    asset = SimpleNamespace(data=SimpleNamespace(joint_pos=q), joint_names=["l_shoulder_pitch", "l_elbow"])
+    env = SimpleNamespace(scene={"robot": asset}, common_step_counter=10)
+    cost = mdp.joints_past_lower_cost(env, S.ARM_LOWER)
+    assert torch.allclose(cost, torch.tensor([0.0, 0.1, 0.25, 0.25]))
+    assert mdp.joints_past_lower(env, S.ARM_LOWER, 0.2, from_step=10).tolist() == [False, False, True, True]
+    assert not mdp.joints_past_lower(env, S.ARM_LOWER, 0.2, from_step=11).any()
 
 
 def test_policy_io():

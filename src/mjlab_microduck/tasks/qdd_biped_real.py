@@ -64,6 +64,10 @@ ARMATURE_6010 = 0.0022  # kg m^2 at the output, measured (the model has 0.00384)
 ARMATURE_3510 = 0.00036  # (0.00064)
 HIP_ROLL_OUT = 0.2793  # rad (16 deg): the hip cover meets the yaw stop pad from ~18 deg
 SHOULDER_FORWARD = -1.4  # rad: the shoulder spiral cable presses on the cover beyond -1.5
+# Nothing stops the arms at their lower limits on the robot (shoulder: a cable, elbow 0:
+# straight): under load they go on, and the controller faults 0.2 rad beyond. Tasks that lean
+# on the hands simulate them free to here.
+ARM_FREE_RANGE = {"shoulder_pitch": -3.0, "elbow": -1.5}  # rad
 BUS_LIMIT_A = 42.0  # [safety] bus_limit_a, the controller's torque limiter
 
 # Command delay in 5 ms physics steps: Pi -> CAN 6 ms + driver loop 2.3 ms, per env. The
@@ -117,9 +121,10 @@ PLAY_SCHEDULE = (
 PLAY_PERIOD_S = 20.0
 
 
-def _real_spec(inner, arm_joint_kd: float = ARM_KD):
+def _real_spec(inner, arm_joint_kd: float = ARM_KD, free_arms: bool = False):
     """Robot spec with the measured rotor inertia, the arm kd and the joint ranges in use.
-    ``arm_joint_kd``: 0 for the tasks whose arm kd is in the explicit PD."""
+    ``arm_joint_kd``: 0 for the tasks whose arm kd is in the explicit PD. ``free_arms``:
+    no simulated stop at the arms' lower limits (ARM_FREE_RANGE)."""
     spec = inner()
     for j in spec.joints:
         if j.name in rc.QDD_ARM_JOINT_NAMES:
@@ -133,9 +138,12 @@ def _real_spec(inner, arm_joint_kd: float = ARM_KD):
     r.range = [r.range[0], HIP_ROLL_OUT]
     r = spec.joint("r_hip_roll")
     r.range = [-HIP_ROLL_OUT, r.range[1]]
-    for n in ("l_shoulder_pitch", "r_shoulder_pitch"):
+    for n in rc.QDD_ARM_JOINT_NAMES:
         r = spec.joint(n)
-        r.range = [SHOULDER_FORWARD, r.range[1]]
+        if free_arms:
+            r.range = [ARM_FREE_RANGE[n[2:]], r.range[1]]
+        elif n.endswith("shoulder_pitch"):
+            r.range = [SHOULDER_FORWARD, r.range[1]]
     return spec
 
 
