@@ -466,6 +466,11 @@ QDD_GETUP_ARMS_STATES_NPZ: Path = Path(os.path.dirname(__file__)) / "qdd_biped" 
 QDD_GETUP_ARMS_DEMO_NPZ: Path = Path(os.path.dirname(__file__)) / "qdd_biped" / "getup_demo_traj_arms.npz"
 # prone -> supine sideways roll (gpu_cem --roll side, logs/getup_arms_v7/roll_side_s0.npz)
 QDD_GETUP_ARMS_ROLL_NPZ: Path = Path(os.path.dirname(__file__)) / "qdd_biped" / "getup_roll_ref_arms.npz"
+# The same for the assembled robot (scripts/qdd_getup_search/real_cem.py, export_real_ref.py):
+# the get-up starts on the front, the roll goes from the back onto the front.
+QDD_GETUP_REAL_DEMO_NPZ: Path = Path(os.path.dirname(__file__)) / "qdd_biped" / "getup_demo_traj_arms_real.npz"
+QDD_GETUP_REAL_ROLL_NPZ: Path = Path(os.path.dirname(__file__)) / "qdd_biped" / "getup_roll_ref_arms_real.npz"
+QDD_GETUP_REAL_STATES_NPZ: Path = Path(os.path.dirname(__file__)) / "qdd_biped" / "getup_states_arms_real.npz"
 QDD_GETUP_ARMS_POLICY_IO_JSON: Path = Path(os.path.dirname(__file__)) / "qdd_biped" / "policy_io_getup_arms.json"
 
 
