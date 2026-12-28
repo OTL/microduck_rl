@@ -770,3 +770,65 @@ register_mjlab_task(
     ),
     runner_cls=QddBipedGetupChainArmsOnPolicyRunner,
 )
+
+# The get-up and the jump again with the assembled robot (tasks/qdd_biped_real_skills.py).
+from .qdd_biped_real_skills import (
+    GETUP_REAL_EXPERIMENT as _QDD_GETUP_REAL_EXPERIMENT,
+    GETUP_REAL_TASK_ID as _QDD_GETUP_REAL_TASK_ID,
+    JUMP_REAL_EXPERIMENT as _QDD_JUMP_REAL_EXPERIMENT,
+    JUMP_REAL_TASK_ID as _QDD_JUMP_REAL_TASK_ID,
+    make_qdd_biped_getup_real_env_cfg,
+    make_qdd_biped_jump_real_env_cfg,
+    real_skill_policy_io_onnx_metadata as _qdd_real_skill_policy_io_onnx_metadata,
+)
+
+
+class QddBipedGetupRealOnPolicyRunner(MicroduckOnPolicyRunner):
+    """The chained get-up policy_io with the assembled robot's gains."""
+
+    def save(self, path: str, infos=None):
+        super().save(path, infos)
+        _attach_onnx_metadata(
+            self, path, lambda: _qdd_real_skill_policy_io_onnx_metadata(_QDD_GETUP_REAL_TASK_ID), "policy_io (getup real)"
+        )
+
+
+class QddJumpRealOnPolicyRunner(QddSkillArmsOnPolicyRunner):
+    """The jump policy_io (arm swing) with the assembled robot's gains."""
+
+    def save(self, path: str, infos=None):
+        MicroduckOnPolicyRunner.save(self, path, infos)
+        spec = self.env.unwrapped.command_manager.get_term("skill").spec
+        _attach_onnx_metadata(
+            self,
+            path,
+            lambda: _qdd_real_skill_policy_io_onnx_metadata(_QDD_JUMP_REAL_TASK_ID, spec),
+            "policy_io (jump real)",
+        )
+
+
+register_mjlab_task(
+    task_id=_QDD_GETUP_REAL_TASK_ID,
+    env_cfg=make_qdd_biped_getup_real_env_cfg(),
+    play_env_cfg=make_qdd_biped_getup_real_env_cfg(play=True),
+    rl_cfg=replace(
+        QddBipedGetupRlCfg,
+        actor=replace(
+            QddBipedGetupRlCfg.actor,
+            distribution_cfg={
+                **QddBipedGetupRlCfg.actor.distribution_cfg,
+                "init_std": _QDD_GETUP_SUPINE_INIT_STD,
+            },
+        ),
+        experiment_name=_QDD_GETUP_REAL_EXPERIMENT,
+        run_name=_QDD_GETUP_REAL_EXPERIMENT,
+    ),
+    runner_cls=QddBipedGetupRealOnPolicyRunner,
+)
+register_mjlab_task(
+    task_id=_QDD_JUMP_REAL_TASK_ID,
+    env_cfg=make_qdd_biped_jump_real_env_cfg(),
+    play_env_cfg=make_qdd_biped_jump_real_env_cfg(play=True),
+    rl_cfg=_arms_rl(QddJumpRlCfg, experiment_name=_QDD_JUMP_REAL_EXPERIMENT, run_name=_QDD_JUMP_REAL_EXPERIMENT),
+    runner_cls=QddJumpRealOnPolicyRunner,
+)

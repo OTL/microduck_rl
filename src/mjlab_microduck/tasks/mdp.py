@@ -8354,6 +8354,7 @@ class reset_from_getup_states:
         path_frontier_s: float | None = None,  # round-4 form of frontiers={"path": ...}
         path_band_s: float = 0.5,
         supine_only: bool = False,  # no lying-on-the-front starts (the supine get-up task)
+        clamp_joints: bool = False,  # joint positions inside the robot's (narrower) joint limits
         asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
     ) -> None:
         if env_ids is None:
@@ -8398,6 +8399,9 @@ class reset_from_getup_states:
         quat = torch.where(standing.unsqueeze(1), q_yaw, quat)
         z = torch.where(standing, stand_z, z)
         joint_pos = torch.where(standing.unsqueeze(1), default_q, joint_pos)
+        if clamp_joints:
+            lim = asset.data.joint_pos_limits[env_ids]
+            joint_pos = torch.clamp(joint_pos, lim[..., 0], lim[..., 1])
 
         root = torch.zeros(num, 13, device=dev)
         root[:, :3] = env.scene.env_origins[env_ids]
@@ -10062,6 +10066,7 @@ def randomize_qdd_flex_gains(
     soft_factor_range: tuple[float, float],
     backlash_rad_range: tuple[float, float],
     joint_spread: float = 0.15,
+    kd_range: tuple[float, float] | None = None,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> None:
     """RESET EVENT: driver kp in series with the leg's flex, quasi-static.
@@ -10073,7 +10078,12 @@ def randomize_qdd_flex_gains(
     k per env log-uniform in ``stiffness_range`` [Nm/rad] (joints matching ``soft_joints``
     times ``soft_factor_range``), +-``joint_spread`` per joint. ``backlash_rad_range``:
     half the gear play. The encoder's share (tau / k + play) is added to the joint_pos
-    observation by qdd_measured_joint_pos."""
+    observation by qdd_measured_joint_pos.
+
+    The same elimination scales the rest of the driver's command (kd term, torque
+    feed-forward) by 1 / (1 + kp / k): kept per joint for the feed-forward
+    (QddRealSkillReferenceAction), and with ``kd_range`` (tasks whose kd is in the explicit
+    PD) applied to the actuators' damping, with that per-joint random scale."""
     from mjlab_microduck.actuator.qdd_motor import QddMotorActuator
 
     asset: Entity = env.scene[asset_cfg.name]
@@ -10086,6 +10096,7 @@ def randomize_qdd_flex_gains(
         st = {
             "k": torch.full((env.num_envs, nj), 1.0e6, device=dev),
             "play": torch.zeros(env.num_envs, nj, device=dev),
+            "gain": torch.ones(env.num_envs, nj, device=dev),
             "soft": soft,
         }
         asset.__dict__["_qdd_flex"] = st
@@ -10104,7 +10115,70 @@ def randomize_qdd_flex_gains(
             continue
         assert act.default_stiffness is not None and act.stiffness is not None
         kp = act.default_stiffness[env_ids] * uni(kp_range, act.default_stiffness.shape[1])
-        act.stiffness[env_ids] = kp / (1.0 + kp / k[:, act.target_ids])
+        gain = 1.0 / (1.0 + kp / k[:, act.target_ids])
+        act.stiffness[env_ids] = kp * gain
+        st["gain"][env_ids[:, None], act.target_ids] = gain
+        if kd_range is not None:
+            assert act.default_damping is not None and act.damping is not None
+            act.damping[env_ids] = act.default_damping[env_ids] * uni(kd_range, kp.shape[1]) * gain
+
+
+class QddEncoderSignals:
+    """What the robot controller reads from the joints, for a joint action: the encoder
+    sits on the motor side of the flex (randomize_qdd_flex_gains), the last reading is one
+    physics step old and the velocity is the mean of the last ``VEL_AVG_S``
+    (robot.toml joint_vel_avg_ticks). Mixed into the reference actions of the get-up and
+    the jump; the action calls _init_encoder, _record_encoder every physics substep
+    and _reset_encoder."""
+
+    VEL_AVG_S = 0.02  # 5 control ticks at 250 Hz
+
+    def _init_encoder(self, env: ManagerBasedRlEnv) -> None:
+        n, nj, dev = self.num_envs, self._entity.num_joints, self.device
+        h = max(1, round(self.VEL_AVG_S / env.physics_dt))
+        self._enc_dq = torch.zeros(n, h, nj, device=dev)
+        self._enc_q = torch.zeros(n, nj, device=dev)
+        self._enc_k = 0
+        self._enc_count = torch.zeros(n, device=dev)  # readings since the reset
+
+    def _reset_encoder(self, env_ids: torch.Tensor | slice | None) -> None:
+        i = env_ids if env_ids is not None else slice(None)
+        self._enc_dq[i] = 0.0
+        self._enc_count[i] = 0.0
+
+    def _record_encoder(self) -> None:
+        self._enc_q = qdd_encoder_joint_pos(self._entity)
+        self._enc_dq[:, self._enc_k % self._enc_dq.shape[1]] = self._entity.data.joint_vel
+        self._enc_k += 1
+        self._enc_count += 1.0
+
+    def measured_pos(self) -> torch.Tensor:
+        """The last reading before the observation: one physics step old."""
+        fresh = (self._enc_count == 0)[:, None]
+        return torch.where(fresh, qdd_encoder_joint_pos(self._entity), self._enc_q)
+
+    def measured_vel(self) -> torch.Tensor:
+        """Mean over VEL_AVG_S (since the reset if that is shorter), one step old."""
+        n = self._enc_count.clamp(1.0, float(self._enc_dq.shape[1]))[:, None]
+        fresh = (self._enc_count == 0)[:, None]
+        return torch.where(fresh, self._entity.data.joint_vel, self._enc_dq.sum(dim=1) / n)
+
+    def _clamp_target(self) -> None:
+        """The controller clips every position target to the joint limits (robot.toml)."""
+        lim = self._entity.data.joint_pos_limits[:, self._target_ids]
+        self._processed_actions = torch.clamp(self._processed_actions, lim[..., 0], lim[..., 1])
+        bias = self._entity.data.encoder_bias[:, self._target_ids]
+        self._entity.set_joint_position_target(self._processed_actions - bias, joint_ids=self._target_ids)
+
+
+def qdd_encoder_joint_pos(asset: Entity) -> torch.Tensor:
+    """[B, J] motor-side joint angle: q + 0 deg error + flex + gear play."""
+    q = asset.data.joint_pos_biased
+    st = asset.__dict__.get("_qdd_flex")
+    if st is None:
+        return q
+    tau = torch.nan_to_num(asset.data.qfrc_actuator)
+    return q + tau / st["k"] + st["play"] * torch.tanh(tau / 0.15)
 
 
 class QddRealJointPositionAction(BusTrackingJointPositionAction):
@@ -10159,14 +10233,7 @@ class QddRealJointPositionAction(BusTrackingJointPositionAction):
         return torch.where(self._fresh[:, None], self._entity.data.projected_gravity_b, -self._up)
 
     def _encoder(self) -> torch.Tensor:
-        """Motor-side joint angle: q + 0 deg error + flex + gear play."""
-        data = self._entity.data
-        q = data.joint_pos_biased
-        st = self._entity.__dict__.get("_qdd_flex")
-        if st is None:
-            return q
-        tau = torch.nan_to_num(data.qfrc_actuator)
-        return q + tau / st["k"] + st["play"] * torch.tanh(tau / 0.15)
+        return qdd_encoder_joint_pos(self._entity)
 
     def process_actions(self, actions: torch.Tensor):
         prev = self._processed_actions
@@ -10205,17 +10272,70 @@ class QddRealJointPositionActionCfg(_JointPositionActionCfgBase):
         return QddRealJointPositionAction(self, env)
 
 
+class QddRealGetupReferenceAction(QddEncoderSignals, GetupReferenceJointPositionAction):
+    """The get-up reference + residual, with the encoder readings of the controller
+    (QddEncoderSignals) kept for the observation."""
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        self._init_encoder(env)
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        super().reset(env_ids)
+        self._reset_encoder(env_ids)
+
+    def apply_actions(self) -> None:
+        self._record_encoder()
+        super().apply_actions()
+        self._clamp_target()
+
+
+@_dataclass(kw_only=True)
+class QddRealGetupReferenceActionCfg(GetupReferenceJointPositionActionCfg):
+    def build(self, env: ManagerBasedRlEnv) -> QddRealGetupReferenceAction:
+        return QddRealGetupReferenceAction(self, env)
+
+
+class QddRealSkillReferenceAction(QddEncoderSignals, SkillReferenceJointPositionAction):
+    """The skill's reference table + residual, with the encoder readings of the
+    controller (QddEncoderSignals) kept for the observation."""
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        self._init_encoder(env)
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        super().reset(env_ids)
+        self._reset_encoder(env_ids)
+
+    def apply_actions(self) -> None:
+        self._record_encoder()
+        i = self._index()
+        super().apply_actions()
+        self._clamp_target()
+        st = self._entity.__dict__.get("_qdd_flex")
+        if st is not None:  # the torque feed-forward works against the same flex as kp
+            tau = self.ref_tau[i] * st["gain"][:, self._target_ids]
+            self._entity.set_joint_effort_target(tau, joint_ids=self._target_ids)
+
+
+@_dataclass(kw_only=True)
+class QddRealSkillReferenceActionCfg(SkillReferenceJointPositionActionCfg):
+    def build(self, env: ManagerBasedRlEnv) -> QddRealSkillReferenceAction:
+        return QddRealSkillReferenceAction(self, env)
+
+
 def qdd_measured_joint_pos(env: ManagerBasedRlEnv, action_name: str = "joint_pos") -> torch.Tensor:
     """OBS: encoder angle - default pose, as the controller sees it (QddRealJointPositionAction)."""
     term = env.action_manager.get_term(action_name)
-    assert isinstance(term, QddRealJointPositionAction)
+    assert isinstance(term, (QddRealJointPositionAction, QddEncoderSignals))
     return term.measured_pos() - term._entity.data.default_joint_pos
 
 
 def qdd_measured_joint_vel(env: ManagerBasedRlEnv, action_name: str = "joint_pos") -> torch.Tensor:
     """OBS: joint velocity averaged like the controller does (QddRealJointPositionAction)."""
     term = env.action_manager.get_term(action_name)
-    assert isinstance(term, QddRealJointPositionAction)
+    assert isinstance(term, (QddRealJointPositionAction, QddEncoderSignals))
     return term.measured_vel()
 
 

@@ -117,13 +117,14 @@ PLAY_SCHEDULE = (
 PLAY_PERIOD_S = 20.0
 
 
-def _real_spec(inner):
-    """Robot spec with the measured rotor inertia, the arm kd and the joint ranges in use."""
+def _real_spec(inner, arm_joint_kd: float = ARM_KD):
+    """Robot spec with the measured rotor inertia, the arm kd and the joint ranges in use.
+    ``arm_joint_kd``: 0 for the tasks whose arm kd is in the explicit PD."""
     spec = inner()
     for j in spec.joints:
         if j.name in rc.QDD_ARM_JOINT_NAMES:
             d = list(j.damping)
-            d[0] = rc.ARM_JOINT_DAMPING + ARM_KD
+            d[0] = rc.ARM_JOINT_DAMPING + arm_joint_kd
             j.damping = d
         if j.name in rc.QDD_ARMS_JOINT_NAMES:
             small = j.name.endswith(("ankle_pitch", "shoulder_pitch", "elbow"))
@@ -313,7 +314,11 @@ def make_qdd_biped_rough_real_imu_env_cfg(play: bool = False) -> ManagerBasedRlE
 
 def build_real_policy_io(task: str) -> dict:
     """The arms walking contract with the gains and joint ranges trained here."""
-    io = A.build_walking_arms_policy_io(task)
+    return set_real_actuators(A.build_walking_arms_policy_io(task))
+
+
+def set_real_actuators(io: dict) -> dict:
+    """Write the gains and joint ranges of the assembled robot into a policy_io (returned)."""
     acts = io["actuators"]
     kd = {n: LEG_KD for n in rc.QDD_JOINT_NAMES}
     kd.update({n: ANKLE_KD for n in rc.QDD_JOINT_NAMES if n.endswith("ankle_pitch")})
