@@ -5,3 +5,4 @@ Values in metrics.json come from the training log, not from a separate evaluatio
 
 - jump_run1: Mjlab-Skill-Hop-ArmSwing-QddBipedArmsReal, 2000 iterations, RunPod
 - getup_run1: Mjlab-Getup-Chain-QddBipedArmsReal, 3000 iterations requested, Google Colab T4 (added when it ends)
+- getup_run1_partial: checkpoint of the same get-up run while it was still training (iteration 500)
