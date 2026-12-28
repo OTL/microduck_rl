@@ -48,7 +48,7 @@ def test_robot_and_signals(task_env):
                 {True: R.ARM_KP}.get(arm, 20.0 if small else 40.0 if "pitch" in n or "knee" in n else 30.0)
             )
         lags = act.cfg.delay_min_lag * m.opt.timestep, act.cfg.delay_max_lag * m.opt.timestep
-        want = S.COMMAND_DELAY_S if task == S.GETUP_REAL_TASK_ID else S.JUMP_COMMAND_DELAY_S
+        want = S.COMMAND_DELAY_S
         assert lags == pytest.approx(want, abs=m.opt.timestep)
     # the get-up leans on its hands: no simulated stop where the robot has none
     getup = task == S.GETUP_REAL_TASK_ID
@@ -173,7 +173,8 @@ def test_jump_starts_in_the_walking_pose_with_the_controllers_signals():
     cfg = S.make_qdd_biped_jump_real_env_cfg()
     dt = cfg.sim.mujoco.timestep
     legs = cfg.scene.entities["robot"].articulation.actuators[0]
-    assert legs.delay_min_lag * dt >= 0.01 and legs.delay_max_lag * dt >= 0.02
+    # measured against the controller (robo response_check.py), not guessed: run 2's 10-22 ms was too slow
+    assert abs(legs.delay_min_lag * dt - 0.005) < 1e-9 and abs(legs.delay_max_lag * dt - 0.015) < 1e-9
     cfg.scene.num_envs = 32
     cfg.commands["skill"].start_pose_scale = (1.0, 1.0)
     cfg.commands["skill"].start_pose_noise = 0.0
@@ -201,5 +202,37 @@ def test_jump_starts_in_the_walking_pose_with_the_controllers_signals():
         assert same.any()
         ref = act.ref_q[act._index() - 1 - act._dec][:, j]  # (the skill clock is a step on already)
         assert torch.allclose(act._processed_actions[same, j], ref[same], atol=1e-3)
+    finally:
+        env.close()
+
+
+def test_getup_targets_are_the_controllers():
+    """One target per policy step, reached by a line over the step; readings with their own errors."""
+    cfg = load_env_cfg(S.GETUP_REAL_TASK_ID)
+    cfg.scene.num_envs = 8
+    env = ManagerBasedRlEnv(cfg, device="cpu")
+    try:
+        env.reset()
+        act = env.action_manager.get_term("joint_pos")
+        d = env.scene["robot"].data
+        assert torch.allclose(act.measured_pos(), d.joint_pos_biased)  # not the last episode's torque
+        env.step(torch.zeros(8, 14))
+        seen, inner = [], act.apply_actions
+
+        def apply_actions():
+            inner()
+            seen.append(act._processed_actions.clone())
+
+        act.apply_actions, act._clamp_target = apply_actions, lambda: None
+        a = torch.zeros(8, 14)
+        j = list(act._target_names).index("l_hip_yaw")
+        a[:, j] = 0.2
+        env.step(a)
+        x = torch.stack(seen)[:, :, j]
+        assert x.shape[0] == act._dec
+        step = x[1:] - x[:-1]
+        assert torch.allclose(step, step[:1].expand_as(step), atol=1e-5) and (step.abs() > 1e-4).any()
+        g = act.measured_gravity()
+        assert torch.allclose(g.norm(dim=-1), torch.ones(8), atol=1e-3)
     finally:
         env.close()

@@ -10200,8 +10200,13 @@ class QddEncoderSignals:
         self._enc_dq[i] = 0.0
         self._enc_count[i] = 0.0
 
+    def _rest_encoder(self) -> torch.Tensor:
+        """The reading at a reset: no torque yet (qfrc_actuator is still the last episode's)."""
+        return self._entity.data.joint_pos_biased
+
     def _record_encoder(self) -> None:
-        self._enc_q = qdd_encoder_joint_pos(self._entity)
+        fresh = (self._enc_count == 0)[:, None]
+        self._enc_q = torch.where(fresh, self._rest_encoder(), qdd_encoder_joint_pos(self._entity))
         self._enc_dq[:, self._enc_k % self._enc_dq.shape[1]] = self._entity.data.joint_vel
         self._enc_k += 1
         self._enc_count += 1.0
@@ -10209,7 +10214,7 @@ class QddEncoderSignals:
     def measured_pos(self) -> torch.Tensor:
         """The last reading before the observation: one physics step old."""
         fresh = (self._enc_count == 0)[:, None]
-        return torch.where(fresh, qdd_encoder_joint_pos(self._entity), self._enc_q)
+        return torch.where(fresh, self._rest_encoder(), self._enc_q)
 
     def measured_vel(self) -> torch.Tensor:
         """Mean over VEL_AVG_S (since the reset if that is shorter), one step old."""
@@ -10335,25 +10340,70 @@ class QddRealJointPositionActionCfg(_JointPositionActionCfgBase):
 
 class QddRealGetupReferenceAction(QddEncoderSignals, GetupReferenceJointPositionAction):
     """The get-up reference + residual, with the encoder readings of the controller
-    (QddEncoderSignals) kept for the observation."""
+    (QddEncoderSignals) kept for the observation. cfg.controller_targets: the targets as the
+    controller makes them (robo getup.rs / controller.rs): reference + residual once per policy
+    step, the reference at the middle of the step, and a linear ramp to it over the step. Without
+    it (get-up run 1, 2026-12-28) the residual came at once here and about 10 ms later there."""
 
     def __init__(self, cfg, env: ManagerBasedRlEnv):
         super().__init__(cfg, env)
         self._init_encoder(env)
+        n, dev = self.num_envs, self.device
+        self._dec = int(env.cfg.decimation)
+        self._sub = 0
+        self._fresh = torch.ones(n, dtype=torch.bool, device=dev)
+        self._ramp_from = torch.zeros_like(self._processed_actions)
+        self._ramp_to = torch.zeros_like(self._processed_actions)
+        self._up = torch.zeros(n, 3, device=dev)
+        self._v_prev = torch.zeros(n, 3, device=dev)
+        self._mahony_kp = torch.zeros(n, 1, device=dev)
+
+    _filter_gravity = QddRealJointPositionAction._filter_gravity
+    measured_gravity = QddRealJointPositionAction.measured_gravity
 
     def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
         super().reset(env_ids)
         self._reset_encoder(env_ids)
+        i = env_ids if env_ids is not None else slice(None)
+        self._fresh[i] = True
+        if self.cfg.controller_targets:  # the reference starts from the encoders, not from the true angles
+            q = self._entity.data.joint_pos[i][:, self._target_ids]
+            bias = self._entity.data.encoder_bias[i][:, self._target_ids]
+            self.q_start[i] = torch.where(self.q_start[i] == q, q + bias, self.q_start[i])
+            if self.t_roll > 0:
+                self.q_roll[i] = q + bias
+        if self.cfg.gravity_filter_kp is not None:
+            lo, hi = self.cfg.gravity_filter_kp
+            self._mahony_kp[i] = lo + (hi - lo) * torch.rand_like(self._mahony_kp[i])
+
+    def process_actions(self, actions: torch.Tensor):
+        super().process_actions(actions)
+        self._sub = 0
+        if self.cfg.controller_targets:
+            ref = self.reference(self.t + 0.5 * self._dec * self._pdt, self.q_start)
+            a = torch.zeros_like(self._raw_actions) if self.zero_residual else self._raw_actions
+            new = ref + a * (self._scale * self.residual_gain)
+            self._ramp_from = torch.where(self._fresh[:, None], new, self._ramp_to)
+            self._ramp_to = new
 
     def apply_actions(self) -> None:
         self._record_encoder()
+        if self.cfg.gravity_filter_kp is not None:
+            self._filter_gravity()
         super().apply_actions()
+        if self.cfg.controller_targets:
+            w = min(1.0, (self._sub + 1) / self._dec)
+            self._processed_actions = self._ramp_from + w * (self._ramp_to - self._ramp_from)
         self._clamp_target()
+        self._sub += 1
+        self._fresh[:] = False
 
 
 @_dataclass(kw_only=True)
 class QddRealGetupReferenceActionCfg(GetupReferenceJointPositionActionCfg):
     target_lower: Optional[dict] = None  # joint regex -> lower limit of the targets [rad]
+    controller_targets: bool = False
+    gravity_filter_kp: Optional[tuple[float, float]] = None  # 1/s, per env: the controller's Mahony kp
 
     def build(self, env: ManagerBasedRlEnv) -> QddRealGetupReferenceAction:
         return QddRealGetupReferenceAction(self, env)
@@ -10447,7 +10497,7 @@ def qdd_estimated_gravity(
     """OBS: projected gravity from the controller's filter (gravity_filter_kp), with the IMU
     misalignment of projected_gravity_imu_misaligned."""
     term = env.action_manager.get_term(action_name)
-    assert isinstance(term, (QddRealJointPositionAction, QddRealSkillReferenceAction))
+    assert isinstance(term, (QddRealJointPositionAction, QddRealSkillReferenceAction, QddRealGetupReferenceAction))
     assert term.cfg.gravity_filter_kp is not None
     return quat_apply(_imu_misalignment_quat(env, math.radians(max_angle_deg)), term.measured_gravity())
 
