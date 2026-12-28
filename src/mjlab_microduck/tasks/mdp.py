@@ -10362,7 +10362,7 @@ class QddRealGetupReferenceActionCfg(GetupReferenceJointPositionActionCfg):
 class QddRealSkillReferenceAction(QddEncoderSignals, SkillReferenceJointPositionAction):
     """The skill's reference table + residual, with the encoder readings of the
     controller (QddEncoderSignals) kept for the observation. Like the controller since
-    2026-12-28 (robo L188 / L189): the residual ramps over the policy step
+    2026-12-28 (robo L198 / L199): the residual ramps over the policy step
     (cfg.residual_ramp), the gravity is its filter's (cfg.gravity_filter_kp) and the walking pose
     the skill starts in fades out over cfg.entry_fade_s (SkillClockCommand.entry_offset)."""
 

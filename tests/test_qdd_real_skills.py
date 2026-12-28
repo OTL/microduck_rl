@@ -169,7 +169,7 @@ def test_legs_are_the_remade_ones():
 
 
 def test_jump_starts_in_the_walking_pose_with_the_controllers_signals():
-    """Run 1 (2026-12-28) jumped in mjlab only: robo lessons L188 / L189."""
+    """Run 1 (2026-12-28) jumped in mjlab only: robo lessons L198 / L199."""
     cfg = S.make_qdd_biped_jump_real_env_cfg()
     dt = cfg.sim.mujoco.timestep
     legs = cfg.scene.entities["robot"].articulation.actuators[0]
