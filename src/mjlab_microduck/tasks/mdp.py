@@ -10404,7 +10404,7 @@ class QddRealGetupReferenceAction(QddEncoderSignals, GetupReferenceJointPosition
             ref = self.reference(self.t + 0.5 * self._dec * self._pdt, self.q_start)
             a = torch.zeros_like(self._raw_actions) if self.zero_residual else self._raw_actions
             new = ref + a * (self._scale * self.residual_gain)
-            self._ramp_from = torch.where(self._fresh[:, None], new, self._ramp_to)
+            self._ramp_from = torch.where(self._fresh[:, None], self._rest_encoder()[:, self._target_ids], self._ramp_to)
             self._ramp_to = new
 
     def apply_actions(self) -> None:
