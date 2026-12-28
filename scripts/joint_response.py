@@ -6,8 +6,8 @@ the robo repo's sim_bridge/tools/response_check.py.
 The torso is clamped in the air, the targets of hip pitch, knee and ankle are sines with the
 task's own target path; per joint and frequency: gain and delay from the target to the encoder reading the
 controller has when it makes that target, over the task's range of delays, gains and flex
-(2 / 50 / 98 %). A policy can only be as fast as this allows: too short a delay made jump run 1
-shake on the controller (2026-12-28, robo L199).
+(2 / 50 / 98 %), and the same for the joint speed the policy sees (gain over 2 pi f). Jump run 2
+got the speed without the winding of the flex and shook at 25 Hz on the controller (robo L202).
 """
 
 import argparse
@@ -23,7 +23,7 @@ from mjlab.tasks.registry import load_env_cfg
 import mjlab_microduck.tasks  # noqa: F401
 from mjlab_microduck.tasks.mdp import qdd_encoder_joint_pos
 
-FREQS = (3.125, 7.8125, 12.5)  # Hz: whole periods in the 0.64 s gait clock of the robo half
+FREQS = (3.125, 7.8125, 12.5, 18.75)  # Hz: whole periods in the 0.64 s gait clock of the robo half
 JOINTS = ("hip_pitch", "knee", "ankle_pitch")
 AMPLITUDE = 0.05  # rad
 POLICY_DT = 0.02  # the robo half ramps between 50 Hz points
@@ -72,39 +72,48 @@ def main() -> None:
         robot.set_joint_position_target(target - robot.data.encoder_bias[:, ids], joint_ids=ids)
         robot.set_joint_velocity_target(torch.zeros_like(target), joint_ids=ids)
         robot.set_joint_effort_target(torch.zeros_like(target), joint_ids=ids)
+        term._record_encoder()  # the task's own readings
+        term._sub = getattr(term, "_sub", 0) + 1
+        if hasattr(term, "_fresh"):
+            term._fresh[:] = False
+        state["dq"].append(term.measured_vel()[:, ids].numpy().copy())
         state["q"].append(qdd_encoder_joint_pos(robot)[:, ids].numpy().copy())
         state["target"].append(target.numpy().copy())
         state["k"] = k + 1
 
     term.apply_actions = apply_actions
-    out = {"task": a.task, "freqs_hz": FREQS, "joints": JOINTS, "response": {}}
+    out = {"task": a.task, "freqs_hz": FREQS, "joints": JOINTS, "response": {}, "speed": {}}
     n_steps = round(T_END / env.step_dt)
-    for shift in range(3):
-        f_of = {j: FREQS[(i + shift) % 3] for i, j in enumerate(JOINTS)}
+    for shift in range(len(FREQS)):
+        f_of = {j: FREQS[(i + shift) % len(FREQS)] for i, j in enumerate(JOINTS)}
         n = round(T_END / POLICY_DT) + 3
         table = torch.zeros(n, len(order))
         for j, name in enumerate(order):
             for joint, f in f_of.items():
                 if name.endswith(joint):
                     table[:, j] = AMPLITUDE * torch.sin(2 * math.pi * f * POLICY_DT * torch.arange(n))
-        state.update(k=0, table=table, q=[], target=[])
+        state.update(k=0, table=table, q=[], dq=[], target=[])
         env.reset()
         robot.write_joint_state_to_sim(robot.data.default_joint_pos.clone(), torch.zeros_like(robot.data.joint_vel))
         for _ in range(n_steps):
             env.step(torch.zeros(a.num_envs, len(order)))
         # the controller has the reading of the physics step before
-        q, target = np.stack(state["q"][:-1]), np.stack(state["target"][1:])
+        target = np.stack(state["target"][1:])
         t = np.arange(1, len(state["q"])) * h
         m = t >= T_FIT
+        pct = lambda v: [round(float(x), 3) for x in np.percentile(v, (2, 50, 98))]
         for joint, f in f_of.items():
             cols = [j for j, name in enumerate(order) if name.endswith(joint)]
-            r = np.concatenate([fit(t[m], q[m][:, :, j], f) / fit(t[m], target[m][:, :, j], f) for j in cols])
-            lag = (-np.angle(r) % (2 * math.pi)) / (2 * math.pi * f) * 1e3
-            pct = lambda v: [round(float(x), 3) for x in np.percentile(v, (2, 50, 98))]
-            out["response"][f"{joint} {f:g} Hz"] = {"gain": pct(np.abs(r)), "lag_ms": pct(lag)}
+            for key, sig, unit in (("response", "q", 1.0), ("speed", "dq", 2j * math.pi * f)):
+                x = np.stack(state[sig][:-1])
+                r = np.concatenate([fit(t[m], x[m][:, :, j], f) / fit(t[m], target[m][:, :, j], f) for j in cols])
+                r = r / unit
+                lag = (-np.angle(r) % (2 * math.pi)) / (2 * math.pi * f) * 1e3
+                out[key][f"{joint} {f:g} Hz"] = {"gain": pct(np.abs(r)), "lag_ms": pct(lag)}
     a.out.write_text(json.dumps(out, indent=1) + "\n")
-    for k, v in sorted(out["response"].items()):
-        print(f"{k:20s} gain {v['gain']}  delay {v['lag_ms']} ms")
+    for key in ("response", "speed"):
+        for k, v in sorted(out[key].items()):
+            print(f"{key:9s}{k:20s} gain {v['gain']}  delay {v['lag_ms']} ms")
 
 
 if __name__ == "__main__":

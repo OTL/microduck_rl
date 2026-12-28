@@ -63,12 +63,13 @@ def test_target_ramp_and_measured_state(env):
     term = env.action_manager.get_term("joint_pos")
     robot = env.scene["robot"]
     env.step(torch.zeros(32, 14))
-    seen, vel = [], []
+    seen, vel, flex = [], [], [term._enc_flex.clone()]
     orig = robot.set_joint_position_target
 
     def spy(target, joint_ids=None):
         seen.append(target.clone())
         vel.append(robot.data.joint_vel.clone())
+        flex.append(term._enc_flex.clone())
         return orig(target, joint_ids=joint_ids)
 
     robot.set_joint_position_target = spy
@@ -83,7 +84,8 @@ def test_target_ramp_and_measured_state(env):
     for i, t in enumerate(seen):
         want = prev + (goal - prev) * (i + 1) / 4 - bias
         assert torch.allclose(t[keep], want[keep], atol=1e-5)
-    assert torch.allclose(term.measured_vel()[keep], torch.stack(vel).mean(0)[keep], atol=1e-5)
+    want = torch.stack(vel).mean(0) + (flex[-1] - flex[0]) / 0.02  # the motor side of the flex
+    assert torch.allclose(term.measured_vel()[keep], want[keep], atol=1e-4)
     # encoder error: joint zero + flex + play, a few degrees at most
     err = (term.measured_pos() - robot.data.joint_pos)[keep]
     assert err.abs().max() < 0.3

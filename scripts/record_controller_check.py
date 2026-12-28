@@ -77,13 +77,15 @@ def main() -> None:
         acc[2] += 9.81
         v_prev[0] = v
         rec = {
-            "dq": row(data.joint_vel[0, ids]),
             "gyro": row(data.root_link_ang_vel_b[0]),
             "acc": row(quat_apply_inverse(data.root_link_quat_w, acc[None])[0]),
             "quat": row(data.root_link_quat_w[0]),
         }
         inner()
         rec["q"] = row((term._enc_q if hasattr(term, "_enc_q") else term._q_hist[:, term._sub - 1])[0, ids])
+        # the raw encoder speed of this substep (the controller averages it itself)
+        dq = term._enc_dq[:, (term._enc_k - 1) % term._enc_dq.shape[1]] if hasattr(term, "_enc_dq") else None
+        rec["dq"] = row((term._dq_hist[:, term._sub - 1] if dq is None else dq)[0, ids])
         tau = data.joint_effort_target[0, ids]
         flex = term._entity.__dict__.get("_qdd_flex")
         if flex is not None:

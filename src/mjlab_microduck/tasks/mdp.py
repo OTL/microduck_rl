@@ -10191,6 +10191,8 @@ class QddEncoderSignals:
         h = max(1, round(self.VEL_AVG_S / env.physics_dt))
         self._enc_dq = torch.zeros(n, h, nj, device=dev)
         self._enc_q = torch.zeros(n, nj, device=dev)
+        self._enc_flex = torch.zeros(n, nj, device=dev)  # encoder - link angle at the last reading
+        self._enc_dt = env.physics_dt
         self._enc_k = 0
         self._enc_count = torch.zeros(n, device=dev)  # readings since the reset
         self._target_lim: torch.Tensor | None = None
@@ -10206,8 +10208,15 @@ class QddEncoderSignals:
 
     def _record_encoder(self) -> None:
         fresh = (self._enc_count == 0)[:, None]
-        self._enc_q = torch.where(fresh, self._rest_encoder(), qdd_encoder_joint_pos(self._entity))
-        self._enc_dq[:, self._enc_k % self._enc_dq.shape[1]] = self._entity.data.joint_vel
+        q = torch.where(fresh, self._rest_encoder(), qdd_encoder_joint_pos(self._entity))
+        # the encoder's own speed: the motor also turns while the flex winds up. The link's speed
+        # alone hid a 25 Hz ankle oscillation of jump run 2 (2026-12-29).
+        flex = q - self._entity.data.joint_pos_biased
+        # (not at the start: the first torque winds the flex up within one step here)
+        settled = (self._enc_count > 1)[:, None]
+        wind = torch.where(settled, flex - self._enc_flex, torch.zeros_like(flex)) / self._enc_dt
+        self._enc_dq[:, self._enc_k % self._enc_dq.shape[1]] = self._entity.data.joint_vel + wind
+        self._enc_q, self._enc_flex = q, flex
         self._enc_k += 1
         self._enc_count += 1.0
 
@@ -10262,6 +10271,8 @@ class QddRealJointPositionAction(BusTrackingJointPositionAction):
         self._sub = 0
         self._q_hist = torch.zeros(n, self._dec, nj, device=dev)
         self._dq_hist = torch.zeros(n, self._dec, nj, device=dev)
+        self._enc_flex = torch.zeros(n, nj, device=dev)  # encoder - link angle at the last reading
+        self._enc_count = torch.zeros(n, device=dev)  # readings since the reset
         # gravity direction as the controller estimates it (cfg.gravity_filter_kp)
         self._up = torch.zeros(n, 3, device=dev)
         self._v_prev = torch.zeros(n, 3, device=dev)
@@ -10301,6 +10312,18 @@ class QddRealJointPositionAction(BusTrackingJointPositionAction):
     def _encoder(self) -> torch.Tensor:
         return qdd_encoder_joint_pos(self._entity)
 
+    def _record_encoder(self) -> None:
+        """Position and speed of the motor side (QddEncoderSignals: the flex winds up)."""
+        i = min(self._sub, self._dec - 1)
+        q = self._encoder()
+        flex = q - self._entity.data.joint_pos_biased
+        self._enc_count = torch.where(self._fresh, torch.zeros_like(self._enc_count), self._enc_count + 1.0)
+        settled = (self._enc_count > 1)[:, None]
+        wind = torch.where(settled, flex - self._enc_flex, torch.zeros_like(flex)) / self._env_ref.physics_dt
+        self._q_hist[:, i] = q
+        self._dq_hist[:, i] = self._entity.data.joint_vel + wind
+        self._enc_flex = flex
+
     def process_actions(self, actions: torch.Tensor):
         prev = self._processed_actions
         super().process_actions(actions)
@@ -10308,12 +10331,10 @@ class QddRealJointPositionAction(BusTrackingJointPositionAction):
         self._sub = 0
 
     def apply_actions(self) -> None:
-        q, dq = self._encoder(), self._entity.data.joint_vel
+        self._record_encoder()
         if self.cfg.gravity_filter_kp is not None:
             self._filter_gravity()
         i = min(self._sub, self._dec - 1)
-        self._q_hist[:, i] = q
-        self._dq_hist[:, i] = dq
         goal = self._processed_actions
         self._processed_actions = self._prev_target + (goal - self._prev_target) * ((i + 1) / self._dec)
         super().apply_actions()

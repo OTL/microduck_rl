@@ -62,13 +62,14 @@ def test_steps_with_controller_side_readings(task_env):
     _, env = task_env
     env.reset()
     term, robot = env.action_manager.get_term("joint_pos"), env.scene["robot"]
-    vel = []
+    vel, flex = [], []
     orig = robot.set_joint_position_target
     h = term._enc_dq.shape[1]
     assert h * env.physics_dt == pytest.approx(0.02)
 
     def spy(target, joint_ids=None):
         vel.append(robot.data.joint_vel.clone())
+        flex.append(term._enc_flex.clone())
         return orig(target, joint_ids=joint_ids)
 
     robot.set_joint_position_target = spy
@@ -84,11 +85,13 @@ def test_steps_with_controller_side_readings(task_env):
         if n in rc.QDD_ARM_JOINT_NAMES:
             assert lim[0, k, 0] == pytest.approx(0.0 if n.endswith("elbow") else R.SHOULDER_FORWARD)
     assert (term._processed_actions >= lim[..., 0] - 1e-5).all() and (term._processed_actions <= lim[..., 1] + 1e-5).all()
-    keep = (term._enc_count >= h) & ~env.reset_buf
+    keep = (term._enc_count >= h + 2) & ~env.reset_buf
     assert keep.any()
     # two target writes per substep (reference, then clipped): every other reading
-    want = torch.stack(vel[::2][-h:]).mean(0)
+    want = torch.stack(vel[::2][-h:]).mean(0) + (flex[-1] - flex[::2][-h - 1]) / 0.02
     assert torch.allclose(term.measured_vel()[keep], want[keep], atol=1e-4)
+    # with the link's speed alone jump run 2 shook at 25 Hz on the controller and not here
+    assert (want - torch.stack(vel[::2][-h:]).mean(0))[keep].abs().max() > 0.3
     err = (term.measured_pos() - robot.data.joint_pos)[keep]
     assert 0.0 < err.abs().max() < 0.4
 
@@ -193,7 +196,7 @@ def test_jump_starts_in_the_walking_pose_with_the_controllers_signals():
         early = act._processed_actions[first, j]
         assert (early < 0.7854 - 0.2).all()  # still near the walking pose
         g = env.observation_manager.compute()["actor"][:, 3:6]
-        assert (g[first, 2] < -0.98).all()
+        assert (g[first, 2] < -0.96).all()  # noise: 0.02
         # 0.4 s on, the walking pose is gone from the targets
         for _ in range(45):
             env.step(torch.zeros(32, 14))
