@@ -88,11 +88,11 @@ KD_RANGE = (0.7, 1.2)
 ENCODER_BIAS = (-0.03, 0.03)  # rad: the ankle zeros were off by 1.0 / 1.35 deg
 TORSO_MASS_RANGE = (0.9, 1.2)  # wiring, covers: the built torso is ~0.1 kg over the model
 # The legs remade on 2026-12-28 (robo PR #389, robot/generated/biped_arms.xml): left leg
-# (mass, CoM, fullinertia xx yy zz xy xz yz); the right one mirrors y. +0.2 kg per leg. The walking
+# (mass, CoM, fullinertia xx yy zz xy xz yz); the right one mirrors y. +0.13 kg per leg. The walking
 # policies up to walk1227 were trained on the legs before (0.59 / 0.432 / 0.139 kg).
 LEG_INERTIALS = {
-    "thigh": (0.718, (0.0, 0.012429, -0.100125), (0.00155507, 0.00155334, 0.000361633, 0.0, 0.0, 0.000266601)),
-    "shank": (0.486, (0.0, 0.0216667, -0.0997737), (0.00113962, 0.000914828, 0.000327462, 0.0, 0.0, 0.000318283)),
+    "thigh": (0.67, (0.0, 0.0133194, -0.102642), (0.00141246, 0.00141867, 0.000346487, 0.0, 0.0, 0.000244145)),
+    "shank": (0.47, (0.0, 0.0224043, -0.100957), (0.00108811, 0.000871089, 0.000317295, 0.0, 0.0, 0.000305818)),
     "foot": (0.154, (0.0, 0.0, -0.04), (6.80167e-05, 0.000293883, 0.000351633, 0.0, 0.0, 0.0)),
 }
 KNEE_MOTOR_Y = (0.038, 0.023)  # m: centre of the knee motor's shapes on the thigh, in the MJCF -> now
