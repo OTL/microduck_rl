@@ -149,3 +149,15 @@ def test_policy_io():
         assert (kp["l_knee"], kd["l_knee"], kd["r_ankle_pitch"]) == (40.0, 0.6, 0.2)
         assert (kp["r_elbow"], kd["r_elbow"]) == (10.0, 0.1)
         assert lim["l_shoulder_pitch"][0] == R.SHOULDER_FORWARD
+
+
+def test_legs_are_the_remade_ones():
+    """Masses and inertias of robo PR #381 in the compiled model, mirrored left / right."""
+    m = R._real_spec(rc.get_qdd_biped_getup_arms_spec).compile()
+    for link, (mass, com, inertia) in R.LEG_INERTIALS.items():
+        left, right = m.body(f"l_{link}"), m.body(f"r_{link}")
+        for b, y in ((left, 1.0), (right, -1.0)):
+            assert abs(b.mass[0] - mass) < 1e-6
+            assert np.allclose(b.ipos, [com[0], y * com[1], com[2]], atol=1e-6)
+            assert abs(b.inertia.sum() - sum(inertia[:3])) < 1e-7
+        assert np.allclose(left.inertia, right.inertia, atol=1e-8)

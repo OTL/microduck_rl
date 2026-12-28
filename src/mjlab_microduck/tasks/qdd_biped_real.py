@@ -85,6 +85,14 @@ IMU_FLEX_STIFFNESS_RANGE = (60.0, 250.0)
 KD_RANGE = (0.7, 1.2)
 ENCODER_BIAS = (-0.03, 0.03)  # rad: the ankle zeros were off by 1.0 / 1.35 deg
 TORSO_MASS_RANGE = (0.9, 1.2)  # wiring, covers: the built torso is ~0.1 kg over the model
+# The legs remade on 2026-12-28 (robo PR #381, robot/generated/biped_arms.xml): left leg
+# (mass, CoM, fullinertia xx yy zz xy xz yz); the right one mirrors y. +0.14 kg per leg. The walking
+# policies up to walk1227 were trained on the legs before (0.59 / 0.432 / 0.139 kg).
+LEG_INERTIALS = {
+    "thigh": (0.659, (0.0, 0.0223733, -0.10327), (0.00152431, 0.00138651, 0.000488848, 0.0, 0.0, 0.000394106)),
+    "shank": (0.487, (0.0, 0.0216222, -0.0997023), (0.00114278, 0.000917518, 0.00032808, 0.0, 0.0, 0.000319035)),
+    "foot": (0.154, (0.0, 0.0, -0.04), (6.80167e-05, 0.000293883, 0.000351633, 0.0, 0.0, 0.0)),
+}
 TORSO_COM_RANGE = {0: (-0.025, 0.025), 1: (-0.015, 0.015), 2: (-0.02, 0.03)}  # m
 
 # --- Commands ---
@@ -122,10 +130,15 @@ PLAY_PERIOD_S = 20.0
 
 
 def _real_spec(inner, arm_joint_kd: float = ARM_KD, free_arms: bool = False):
-    """Robot spec with the measured rotor inertia, the arm kd and the joint ranges in use.
+    """Robot spec with the remade legs, the measured rotor inertia, the arm kd and the joint ranges in use.
     ``arm_joint_kd``: 0 for the tasks whose arm kd is in the explicit PD. ``free_arms``:
     no simulated stop at the arms' lower limits (ARM_FREE_RANGE)."""
     spec = inner()
+    for side, y in (("l", 1.0), ("r", -1.0)):
+        for link, (mass, com, inertia) in LEG_INERTIALS.items():
+            b = spec.body(f"{side}_{link}")
+            b.mass, b.ipos = mass, [com[0], y * com[1], com[2]]
+            b.fullinertia = [*inertia[:3], y * inertia[3], inertia[4], y * inertia[5]]
     for j in spec.joints:
         if j.name in rc.QDD_ARM_JOINT_NAMES:
             d = list(j.damping)

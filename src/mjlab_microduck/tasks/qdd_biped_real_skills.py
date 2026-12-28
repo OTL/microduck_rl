@@ -13,8 +13,8 @@ What changes against qdd_biped_arms.py (the constants are qdd_biped_real.py's):
     42 A limiter, 6-12 ms command delay;
   - leg flex: kp, kd and the torque feed-forward in series with it (randomize_qdd_flex_gains);
     the encoders show the motor side, one physics step old, velocities averaged over 20 ms;
-  - joint zeros off by up to 0.03 rad, torso mass / CoM as in the walking tasks, and legs up to
-    LEG_MASS_RANGE heavier (the stronger shank and thigh under design on 2026-12-28).
+  - joint zeros off by up to 0.03 rad, torso mass / CoM as in the walking tasks, and the
+    legs remade on 2026-12-28 (R.LEG_INERTIALS) within LEG_MASS_RANGE.
 There is no target ramp: the controller ramps only walking targets.
 
 The get-up's references are new too (scripts/qdd_getup_search/real_cem.py, searched on this
@@ -56,7 +56,7 @@ ARM_LOWER_FAULT_FROM_IT = 500  # iterations: only the cost before
 ARM_LOWER_WEIGHT = -5.0
 GETUP_EPISODE_S = 12.0  # roll 4-5 s + get-up 3.5 s, then standing
 GETUP_KIND_PROBS = {"push": 0.2, "stride": 0.2, "drop": 0.2, "crouch": 0.1, "path": 0.3}
-LEG_MASS_RANGE = (1.0, 1.2)  # thigh and shank (0.59 / 0.43 kg): the new parts add ~0.15 kg per leg
+LEG_MASS_RANGE = (0.95, 1.1)  # thigh and shank around R.LEG_INERTIALS: printed parts, screws, spare wire
 
 
 def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, free_arms: bool = False) -> None:
