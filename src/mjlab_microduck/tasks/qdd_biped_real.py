@@ -32,9 +32,11 @@ The actor's 53 inputs and 14 outputs are unchanged: the controller runs it like 
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from functools import partial
 
+import numpy as np
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp import dr
 from mjlab.managers import CurriculumTermCfg, EventTermCfg, ObservationTermCfg, RewardTermCfg
@@ -85,14 +87,16 @@ IMU_FLEX_STIFFNESS_RANGE = (60.0, 250.0)
 KD_RANGE = (0.7, 1.2)
 ENCODER_BIAS = (-0.03, 0.03)  # rad: the ankle zeros were off by 1.0 / 1.35 deg
 TORSO_MASS_RANGE = (0.9, 1.2)  # wiring, covers: the built torso is ~0.1 kg over the model
-# The legs remade on 2026-12-28 (robo PR #381, robot/generated/biped_arms.xml): left leg
-# (mass, CoM, fullinertia xx yy zz xy xz yz); the right one mirrors y. +0.14 kg per leg. The walking
+# The legs remade on 2026-12-28 (robo PR #389, robot/generated/biped_arms.xml): left leg
+# (mass, CoM, fullinertia xx yy zz xy xz yz); the right one mirrors y. +0.2 kg per leg. The walking
 # policies up to walk1227 were trained on the legs before (0.59 / 0.432 / 0.139 kg).
 LEG_INERTIALS = {
-    "thigh": (0.659, (0.0, 0.0223733, -0.10327), (0.00152431, 0.00138651, 0.000488848, 0.0, 0.0, 0.000394106)),
-    "shank": (0.487, (0.0, 0.0216222, -0.0997023), (0.00114278, 0.000917518, 0.00032808, 0.0, 0.0, 0.000319035)),
+    "thigh": (0.718, (0.0, 0.012429, -0.100125), (0.00155507, 0.00155334, 0.000361633, 0.0, 0.0, 0.000266601)),
+    "shank": (0.486, (0.0, 0.0216667, -0.0997737), (0.00113962, 0.000914828, 0.000327462, 0.0, 0.0, 0.000318283)),
     "foot": (0.154, (0.0, 0.0, -0.04), (6.80167e-05, 0.000293883, 0.000351633, 0.0, 0.0, 0.0)),
 }
+KNEE_MOTOR_Y = (0.038, 0.023)  # m: centre of the knee motor's shapes on the thigh, in the MJCF -> now
+HIP_PITCH_BACK = math.radians(35.0)  # rad (was 40 deg): the new thigh cover and cables (docs/leg-remake.md)
 TORSO_COM_RANGE = {0: (-0.025, 0.025), 1: (-0.015, 0.015), 2: (-0.02, 0.03)}  # m
 
 # --- Commands ---
@@ -139,6 +143,14 @@ def _real_spec(inner, arm_joint_kd: float = ARM_KD, free_arms: bool = False):
             b = spec.body(f"{side}_{link}")
             b.mass, b.ipos = mass, [com[0], y * com[1], com[2]]
             b.fullinertia = [*inertia[:3], y * inertia[3], inertia[4], y * inertia[5]]
+        for g in spec.body(f"{side}_thigh").geoms:
+            if abs(g.pos[1] - y * KNEE_MOTOR_Y[0]) < 1e-6:
+                g.pos = [g.pos[0], y * KNEE_MOTOR_Y[1], g.pos[2]]
+            elif not np.isnan(g.fromto[0]) and abs((g.fromto[1] + g.fromto[4]) / 2 - y * KNEE_MOTOR_Y[0]) < 1e-6:
+                shift = y * (KNEE_MOTOR_Y[1] - KNEE_MOTOR_Y[0])
+                g.fromto = [v + shift if k in (1, 4) else v for k, v in enumerate(g.fromto)]
+        r = spec.joint(f"{side}_hip_pitch")
+        r.range = [r.range[0], HIP_PITCH_BACK]
     for j in spec.joints:
         if j.name in rc.QDD_ARM_JOINT_NAMES:
             d = list(j.damping)

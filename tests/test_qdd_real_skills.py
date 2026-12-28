@@ -152,7 +152,7 @@ def test_policy_io():
 
 
 def test_legs_are_the_remade_ones():
-    """Masses and inertias of robo PR #381 in the compiled model, mirrored left / right."""
+    """Masses and inertias of robo PR #389 in the compiled model, mirrored left / right."""
     m = R._real_spec(rc.get_qdd_biped_getup_arms_spec).compile()
     for link, (mass, com, inertia) in R.LEG_INERTIALS.items():
         left, right = m.body(f"l_{link}"), m.body(f"r_{link}")
@@ -161,3 +161,7 @@ def test_legs_are_the_remade_ones():
             assert np.allclose(b.ipos, [com[0], y * com[1], com[2]], atol=1e-6)
             assert abs(b.inertia.sum() - sum(inertia[:3])) < 1e-7
         assert np.allclose(left.inertia, right.inertia, atol=1e-8)
+    for side, y in (("l", 1.0), ("r", -1.0)):  # the knee motor sits 15 mm further in
+        ids = [g for g in range(m.ngeom) if m.geom_bodyid[g] == m.body(f"{side}_thigh").id and m.geom_pos[g][1] != 0]
+        assert len(ids) == 3 and np.allclose(m.geom_pos[ids, 1], y * 0.023, atol=1e-6)
+        assert abs(m.joint(f"{side}_hip_pitch").range[1] - np.radians(35)) < 1e-6
