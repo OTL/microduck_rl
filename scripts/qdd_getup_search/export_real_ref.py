@@ -53,7 +53,7 @@ def main():
     goal = str(f["goal"]) if "goal" in f.files else "stand"  # "lunge": left and right on their own
     rng = np.random.default_rng(0)
     starts, par = C.fall_starts(r, prone=True), C.params(rng, a.runs)
-    par[0] = (0.9, 400.0, 0.0, 1.0, 45.0, 5, 1.0, 0.7) if rc.V2 else (0.9, 160.0, 0.0, 1.0, 22.0, C.COMMAND_DELAY_STEPS, 1.0, 1.0)
+    par[0] = (0.9, 400.0, 0.0, 1.0, 45.0, 5, 1.0, 0.7, None) if rc.V2 else (0.9, 160.0, 0.0, 1.0, 22.0, C.COMMAND_DELAY_STEPS, 1.0, 1.0, None)
     runs = []
     for p in par:
         _, ok, fr = C.rollout((x, nk, goal, starts[rng.integers(len(starts))], p), record=True)
