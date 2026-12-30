@@ -9,6 +9,14 @@ A (iteration, best score, share standing: best / elite / mean, seconds)
 25 best 13.16 ok 0.88 elite 0.83 mu 0.88 2399 s
 30 best 13.80 ok 0.88 elite 0.80 mu 0.62 2855 s
 35 best 11.86 ok 0.75 elite 0.64 mu 0.50 3309 s
+40 best 13.88 ok 0.88 elite 0.84 mu 0.50 3759 s
+45 best 14.98 ok 1.00 elite 0.89 mu 0.88 4213 s
+50 best 15.04 ok 1.00 elite 0.98 mu 0.75 4665 s
+55 best 10.70 ok 0.62 elite 0.55 mu 0.38 5111 s
+60 best 12.13 ok 0.75 elite 0.66 mu 0.62 5555 s
+65 best 12.06 ok 0.75 elite 0.66 mu 0.62 6016 s
+70 best 13.92 ok 0.88 elite 0.83 mu 0.88 6463 s
+75 best 13.14 ok 0.75 elite 0.77 mu 0.88 6917 s
 
 C (iteration, best score, share standing: best / elite / mean, seconds)
 0 best 8.72 ok 0.38 elite 0.08 mu 0.38 90 s
@@ -19,3 +27,11 @@ C (iteration, best score, share standing: best / elite / mean, seconds)
 25 best 13.73 ok 0.88 elite 0.80 mu 0.75 2365 s
 30 best 13.67 ok 0.88 elite 0.80 mu 0.75 2822 s
 35 best 10.76 ok 0.62 elite 0.62 mu 0.62 3273 s
+40 best 12.12 ok 0.75 elite 0.69 mu 0.62 3727 s
+45 best 11.21 ok 0.62 elite 0.53 mu 0.62 4173 s
+50 best 13.02 ok 0.88 elite 0.69 mu 0.75 4618 s
+55 best 12.33 ok 0.75 elite 0.64 mu 0.62 5068 s
+60 best 13.71 ok 0.88 elite 0.80 mu 0.88 5518 s
+65 best 11.56 ok 0.75 elite 0.64 mu 0.62 5980 s
+70 best 14.77 ok 1.00 elite 0.81 mu 0.62 6428 s
+75 best 14.91 ok 1.00 elite 0.92 mu 1.00 6873 s
