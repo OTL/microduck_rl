@@ -1,0 +1,34 @@
+Get-up search with the build spread (code a1d2914, 3 processes each; pop 56, ns 16, sd 0.12, from the 03:32 means)
+
+A (iteration, best score, share standing: best / elite / mean, seconds)
+0 best 10.58 ok 0.56 elite 0.25 mu 0.56 210 s
+5 best 7.43 ok 0.31 elite 0.24 mu 0.25 1004 s
+10 best 9.98 ok 0.50 elite 0.43 mu 0.31 1784 s
+15 best 9.74 ok 0.44 elite 0.36 mu 0.31 2559 s
+20 best 8.85 ok 0.38 elite 0.37 mu 0.38 3343 s
+25 best 8.99 ok 0.38 elite 0.35 mu 0.31 4134 s
+30 best 9.65 ok 0.50 elite 0.47 mu 0.38 4929 s
+35 best 10.36 ok 0.56 elite 0.46 mu 0.38 5728 s
+40 best 11.17 ok 0.62 elite 0.55 mu 0.56 6539 s
+
+C (iteration, best score, share standing: best / elite / mean, seconds)
+0 best 9.07 ok 0.38 elite 0.22 mu 0.38 209 s
+5 best 8.38 ok 0.38 elite 0.36 mu 0.38 1005 s
+10 best 9.46 ok 0.44 elite 0.37 mu 0.38 1798 s
+15 best 9.11 ok 0.44 elite 0.40 mu 0.44 2596 s
+20 best 8.91 ok 0.44 elite 0.30 mu 0.19 3397 s
+25 best 10.25 ok 0.50 elite 0.47 mu 0.44 4185 s
+30 best 8.52 ok 0.31 elite 0.31 mu 0.25 4984 s
+35 best 9.77 ok 0.44 elite 0.41 mu 0.38 5778 s
+40 best 8.61 ok 0.38 elite 0.33 mu 0.38 6583 s
+
+200 falls, seed 5
+==> /home/ogura/v2_1230/rl_search/logs/v2/eval3_0555.txt <==
+A3 best: stand: 69 / 200 (score 8.57)
+C3 best: lunge: 84 / 200 (score 9.25)
+A3 mu: stand: 74 / 200 (score 8.72)
+C3 mu: lunge: 85 / 200 (score 9.31)
+
+==> /home/ogura/v2_1230/rl_search/logs/v2/eval3_start.txt <==
+A2_0332 mu: stand: 67 / 200 (score 8.43)
+C2_0332 mu: lunge: 68 / 200 (score 8.38)

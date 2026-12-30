@@ -1,0 +1,4 @@
+A3 best: stand: 69 / 200 (score 8.57)
+C3 best: lunge: 84 / 200 (score 9.25)
+A3 mu: stand: 74 / 200 (score 8.72)
+C3 mu: lunge: 85 / 200 (score 9.31)

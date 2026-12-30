@@ -1,0 +1,2 @@
+A2_0332 mu: stand: 67 / 200 (score 8.43)
+C2_0332 mu: lunge: 68 / 200 (score 8.38)
