@@ -10,6 +10,13 @@ A (iteration, best score, share standing: best / elite / mean, seconds)
 30 best 9.65 ok 0.50 elite 0.47 mu 0.38 4929 s
 35 best 10.36 ok 0.56 elite 0.46 mu 0.38 5728 s
 40 best 11.17 ok 0.62 elite 0.55 mu 0.56 6539 s
+45 best 10.65 ok 0.56 elite 0.49 mu 0.50 7461 s
+50 best 8.53 ok 0.38 elite 0.34 mu 0.12 8251 s
+55 best 9.97 ok 0.50 elite 0.41 mu 0.31 9033 s
+60 best 10.22 ok 0.50 elite 0.46 mu 0.44 9836 s
+65 best 9.81 ok 0.50 elite 0.45 mu 0.44 10634 s
+70 best 7.82 ok 0.31 elite 0.29 mu 0.31 11428 s
+75 best 10.62 ok 0.56 elite 0.54 mu 0.50 12238 s
 
 C (iteration, best score, share standing: best / elite / mean, seconds)
 0 best 9.07 ok 0.38 elite 0.22 mu 0.38 209 s
@@ -21,6 +28,13 @@ C (iteration, best score, share standing: best / elite / mean, seconds)
 30 best 8.52 ok 0.31 elite 0.31 mu 0.25 4984 s
 35 best 9.77 ok 0.44 elite 0.41 mu 0.38 5778 s
 40 best 8.61 ok 0.38 elite 0.33 mu 0.38 6583 s
+45 best 9.56 ok 0.44 elite 0.38 mu 0.44 7504 s
+50 best 9.09 ok 0.44 elite 0.38 mu 0.38 8290 s
+55 best 9.23 ok 0.50 elite 0.40 mu 0.31 9070 s
+60 best 8.64 ok 0.38 elite 0.37 mu 0.38 9872 s
+65 best 8.51 ok 0.44 elite 0.38 mu 0.38 10660 s
+70 best 8.70 ok 0.38 elite 0.32 mu 0.31 11448 s
+75 best 9.44 ok 0.44 elite 0.38 mu 0.38 12248 s
 
 200 falls, seed 5
 ==> /home/ogura/v2_1230/rl_search/logs/v2/eval3_0555.txt <==
@@ -28,6 +42,12 @@ A3 best: stand: 69 / 200 (score 8.57)
 C3 best: lunge: 84 / 200 (score 9.25)
 A3 mu: stand: 74 / 200 (score 8.72)
 C3 mu: lunge: 85 / 200 (score 9.31)
+
+==> /home/ogura/v2_1230/rl_search/logs/v2/eval3_end.txt <==
+C3 mu: lunge: 80 / 200 (score 9.00)
+C3 best: lunge: 60 / 200 (score 7.79)
+A3 best: stand: 79 / 200 (score 8.99)
+A3 mu: stand: 87 / 200 (score 9.37)
 
 ==> /home/ogura/v2_1230/rl_search/logs/v2/eval3_start.txt <==
 A2_0332 mu: stand: 67 / 200 (score 8.43)
