@@ -63,6 +63,9 @@ def main() -> None:
     robot, ids, h = term._entity, term._target_ids, env.physics_dt
     order = list(term._target_names)
     default = robot.data.default_joint_pos[:, ids].clone()
+    for j, name in enumerate(order):
+        if name.endswith("elbow"):  # off its lower limit (0), where the get-up stands
+            default[:, j] = default[:, j].clamp(min=0.3)
     root = torch.zeros(a.num_envs, 13)
     root[:, :3] = env.scene.env_origins + torch.tensor([0.0, 0.0, 0.8])
     root[:, 3] = 1.0
@@ -89,6 +92,8 @@ def main() -> None:
     term.apply_actions = apply_actions
     out = {"task": a.task, "freqs_hz": FREQS, "joints": JOINTS, "response": {}, "speed": {}}
     n_steps = round(T_END / env.step_dt)
+    q0 = robot.data.default_joint_pos.clone()
+    q0[:, ids] = default
     for shift in range(len(FREQS)):
         f_of = {j: FREQS[(i + shift) % len(FREQS)] for i, j in enumerate(JOINTS)}
         n = round(T_END / POLICY_DT) + 3
@@ -99,7 +104,7 @@ def main() -> None:
                     table[:, j] = AMPLITUDE * torch.sin(2 * math.pi * f * POLICY_DT * torch.arange(n))
         state.update(k=0, table=table, q=[], dq=[], target=[])
         env.reset()
-        robot.write_joint_state_to_sim(robot.data.default_joint_pos.clone(), torch.zeros_like(robot.data.joint_vel))
+        robot.write_joint_state_to_sim(q0, torch.zeros_like(robot.data.joint_vel))
         for _ in range(n_steps):
             env.step(torch.zeros(a.num_envs, len(order)))
         # the controller has the reading of the physics step before

@@ -103,6 +103,8 @@ if qdd_v2.V2:  # nothing is measured yet: v1.1's flex and delays scaled up, wide
     FLEX_STIFFNESS_RANGE = (200.0, 1000.0)
     # from one step less than v1.1: the light joints (hip yaw, elbow) of the controller were 3 - 6 ms ahead of the training
     COMMAND_DELAY_STEPS = (0, 3)
+    # the driver's own delay (0.75 - 1.5 ms assumed) takes kp x delay from the damping: a quarter at the light joints
+    KD_RANGE = (0.5, 1.1)
     IMU_FLEX_STIFFNESS_RANGE = FLEX_STIFFNESS_RANGE  # the Imu tasks are the ones that match the controller
 TORSO_COM_RANGE = {0: (-0.025, 0.025), 1: (-0.015, 0.015), 2: (-0.02, 0.03)}  # m
 
