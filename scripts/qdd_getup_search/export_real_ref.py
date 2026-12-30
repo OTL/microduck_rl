@@ -50,16 +50,17 @@ def main():
     assert [m.joint(i + 1).name for i in range(14)] == r.names  # qpos[7:] in the reference's order
     f = np.load(a.stand)
     x, nk = f["best"], int(f["nk"])
+    goal = str(f["goal"]) if "goal" in f.files else "stand"  # "lunge": left and right on their own
     rng = np.random.default_rng(0)
     starts, par = C.fall_starts(r, prone=True), C.params(rng, a.runs)
-    par[0] = (0.9, 400.0, 0.0, 1.0, 43.0) if rc.V2 else (0.9, 160.0, 0.0, 1.0, 22.0)
+    par[0] = (0.9, 400.0, 0.0, 1.0, 45.0, 5, 1.0, 0.7) if rc.V2 else (0.9, 160.0, 0.0, 1.0, 22.0, C.COMMAND_DELAY_STEPS, 1.0, 1.0)
     runs = []
     for p in par:
-        _, ok, fr = C.rollout((x, nk, "stand", starts[rng.integers(len(starts))], p), record=True)
+        _, ok, fr = C.rollout((x, nk, goal, starts[rng.integers(len(starts))], p), record=True)
         if ok:
             runs.append(([q for q, _ in fr], [v for _, v in fr]))
     print(f"get-up: {len(runs)} of {a.runs} stood")
-    stand = ref_arrays(r, a.stand, "stand")
+    stand = ref_arrays(r, a.stand, goal)
     keep = int(round((C.PREP_S + float(stand["ref_durs_s"].sum()) + 0.5) / FRAME_DT))
     runs = [(np.array(q)[:keep], np.array(v)[:keep]) for q, v in runs]
     np.savez_compressed(

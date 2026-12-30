@@ -10,6 +10,7 @@ needs the arms at -3.3 rad. Goals:
   stand  from lying on the front: hands and knees, hands and feet, squat, stand (left-right
          symmetric: 6 values per key)
   roll   from lying on the back onto the front (12 values per key)
+  lunge  as stand, but left and right on their own (12 values per key): one foot after the other
 
 Every candidate is scored on --ns falls with friction 0.6-1.2, flex 80-400 Nm/rad, kp +-8 %,
 20-24 V and 0-0.15 kg more on each shank.
@@ -38,7 +39,12 @@ import numpy as np
 
 DT = 0.002
 PREP_S, HOLD_S = 1.0, 1.5
+MIN_DUR_S = float(os.environ.get("MIN_DUR_S", "0.06"))
 COMMAND_DELAY_STEPS = 3  # command: 6 ms
+# v2.0: the push-off with the arms needs all of the EduLite 05 (6 Nm): below about 42 V no motion was found,
+# so the search and the training (GETUP_V_RANGE_V2) are for a battery that is at least half full.
+V2_VOLT = (42.0, 49.0)
+V2_STRENGTH = (0.88, 1.05)  # of the motor curves
 ARM_PAST_OK = 0.12  # rad beyond the arms' lower limits (weight on the hands pushes them there)
 SYM = [1, 2, 3, 4, 10, 11]  # hip roll, hip pitch, knee, ankle, shoulder, elbow (left)
 RIGHT = [6, 7, 8, 9, 12, 13]
@@ -121,6 +127,7 @@ class Robot:
         self.torso = m.body(rc.TORSO_BODY).id
         self.feet = [m.body(n).id for n in ("l_foot", "r_foot")]
         self.shanks = [m.body(n).id for n in ("l_shank", "r_shank")]
+        self.hands = [i for i in range(m.ngeom) if "arm_" in m.geom(i).name]
         curves = {k: (np.r_[0, c["rpm"]] * 2 * math.pi / 60, np.r_[c["nm"][0], c["nm"]]) for k, c in v2.MOTORS.items()}
         # [volt, joint, speed / 0.1 rad/s]: the loss of no-load speed moves the curve
         w = np.arange(700) * 0.1
@@ -137,8 +144,9 @@ class Robot:
 
     def torque(self, tgt, q, dq, kp, kd, w_now, volt):
         if hasattr(self, "table"):
-            tau = np.clip(kp * (tgt - q) - kd * dq, -self.eff, self.eff)
-            av = self.limit(w_now, volt)
+            eff = self.eff * self.strength
+            tau = np.clip(kp * (tgt - q) - kd * dq, -eff, eff)
+            av = self.limit(w_now, volt) * self.strength
             return np.where(tau * w_now > 0, np.clip(tau, -av, av), tau)
         tau = np.clip(kp * (tgt - q) - kd * dq, -self.eff, self.eff)
         aw = np.abs(w_now)
@@ -179,12 +187,12 @@ def unpack(r: Robot, x: np.ndarray, nk: int, goal: str) -> tuple[np.ndarray, np.
     else:
         k = x[: nk * 12].reshape(nk, 12)
         q[:, SYM], q[:, RIGHT] = k[:, :6], k[:, 6:]
-        end = ROLL_END
+        end = r.stand if goal == "lunge" else ROLL_END
     q = np.clip(q, r.lo, r.hi)
     for row in q:
         for h in (3, 8):
             row[h] = min(row[h], r.knee_max(row[h - 1]))
-    return np.r_[q, end[None]], np.clip(x[-nk:], 0.06, 1.5)
+    return np.r_[q, end[None]], np.clip(x[-nk:], MIN_DUR_S, 1.8 if V2 else 1.5)
 
 
 def reference(keys, durs, q0, t):
@@ -209,8 +217,9 @@ def progress(r: Robot, d: mujoco.MjData, goal: str) -> float:
 
 def rollout(job, record: bool = False):
     """(score, ok, qpos / qvel every 20 ms when recorded)."""
-    x, nk, goal, start, (friction, flex, mass, kp_scale, volt) = job
+    x, nk, goal, start, (friction, flex, mass, kp_scale, volt, delay, strength, hand) = job
     r: Robot = G["r"]
+    r.strength = strength
     m = r.m
     keys, durs = unpack(r, x, nk, goal)
     kp = r.kp * kp_scale
@@ -218,6 +227,9 @@ def rollout(job, record: bool = False):
     kp, kd = kp * gain, r.kd * gain
     saved = m.geom_friction.copy(), m.body_mass.copy(), m.body_inertia.copy()
     m.geom_friction[:, 0] *= friction
+    if V2:  # the hands' own (the floor's 1.0 won before, and the found push-off slipped in the training environment)
+        m.geom_friction[r.hands, 0] = hand
+        m.geom_priority[r.hands] = 2
     for b in r.shanks:
         m.body_inertia[b] *= 1 + mass / m.body_mass[b]
         m.body_mass[b] += mass
@@ -226,7 +238,7 @@ def rollout(job, record: bool = False):
     mujoco.mj_forward(m, d)
     q0 = d.qpos[r.qa].copy()
     prev = (q0.copy(), np.zeros(14))
-    cmds = [q0.copy()] * (COMMAND_DELAY_STEPS + 1)
+    cmds = [q0.copy()] * (delay + 1)
     n = int(round((PREP_S + durs.sum() + HOLD_S) / DT))
     best, spin, frames, past = 0.0, 0.0, [], 0.0
     if record:
@@ -251,7 +263,7 @@ def rollout(job, record: bool = False):
     if not np.isfinite(d.qpos).all():
         return -10.0, False, frames
     speed = float(np.linalg.norm(d.qvel[:6]))
-    if goal == "stand":
+    if goal != "roll":
         ok = d.xmat[r.torso, 8] > 0.9 and abs(d.qpos[2] - r.stand_z) < 0.03
     else:
         ok = d.xmat[r.torso, 6] < -0.8 and speed < 0.4
@@ -283,11 +295,14 @@ def fall_starts(r: Robot, prone: bool) -> np.ndarray:
 def params(rng, n: int) -> list[tuple]:
     return [
         (
-            rng.uniform(0.6, 1.2),
+            rng.uniform(0.45, 1.1) if V2 else rng.uniform(0.6, 1.2),
             math.exp(rng.uniform(math.log(200), math.log(1000)) if V2 else rng.uniform(math.log(80), math.log(400))),
             rng.uniform(0, 0.15),
-            rng.uniform(0.92, 1.08),
-            rng.uniform(39, 48) if V2 else rng.uniform(20, 24),
+            rng.uniform(0.87, 1.06) if V2 else rng.uniform(0.92, 1.08),
+            rng.uniform(*V2_VOLT) if V2 else rng.uniform(20, 24),
+            int(rng.integers(3, 9)) if V2 else COMMAND_DELAY_STEPS,
+            rng.uniform(*V2_STRENGTH) if V2 else 1.0,
+            rng.uniform(0.35, 1.0) if V2 else 1.0,
         )
         for _ in range(n)
     ]
@@ -295,7 +310,7 @@ def params(rng, n: int) -> list[tuple]:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("goal", choices=("stand", "roll"))
+    ap.add_argument("goal", choices=("stand", "roll", "lunge"))
     ap.add_argument("--init", type=Path, required=True)
     ap.add_argument("--out", type=Path)
     ap.add_argument("--mjcf", nargs="+", default=["train"], help="models the falls are shared between")
@@ -309,7 +324,7 @@ def main():
     ap.add_argument("--budget-s", type=float, default=600)
     a = ap.parse_args()
     _init(*a.mjcf)
-    starts = [fall_starts(r, prone=a.goal == "stand") for r in G["all"]]
+    starts = [fall_starts(r, prone=a.goal != "roll") for r in G["all"]]
     f = np.load(a.init)
     mu, nk = f["best"].copy(), int(f["nk"])
     rng = np.random.default_rng(a.seed)

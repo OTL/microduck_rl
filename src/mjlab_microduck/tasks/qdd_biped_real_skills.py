@@ -60,6 +60,11 @@ JUMP_START_OFFSET = {r".*_hip_pitch": 0.1927, r".*_knee": -0.3854, r".*_ankle_pi
 JUMP_ACTION_RATE_SCALE = 2.0
 JUMP_FLEX_V2 = (150.0, 600.0)  # Nm/rad
 JUMP_PUSH_INTERVAL_S = (1.9, 3.5)
+# v2.0's first get-up run (1,200 iterations) stayed at the push-off with the arms: the EduLite 05 at the shoulders
+# are at their 6 Nm there, and with an empty battery (38 V) and 0.8 of the maker's curve nothing found gets up.
+# So the get-up is for a battery at least half full; the controller has to check that before it starts one.
+GETUP_V_RANGE_V2 = (42.0, 49.0)
+GETUP_STRENGTH_V2 = (0.88, 1.05)
 # The controller's lower limits of the arms: no mechanical stop there (R.ARM_FREE_RANGE), so a
 # hand that is leaned on can push the arm beyond; 0.2 rad further is a joint-limit fault.
 ARM_LOWER = {r".*_shoulder_pitch": R.SHOULDER_FORWARD, r".*_elbow": 0.0}  # rad
@@ -175,6 +180,10 @@ def make_qdd_biped_getup_real_env_cfg(play: bool = False) -> ManagerBasedRlEnvCf
                 "from_step": ARM_LOWER_FAULT_FROM_IT * NUM_STEPS_PER_ENV,
             },
         )
+    if rc.V2:
+        for ev in cfg.events.values():
+            if "v_bus_range" in ev.params:
+                ev.params.update(v_bus_range=GETUP_V_RANGE_V2, strength_range=GETUP_STRENGTH_V2)
     cfg.episode_length_s = GETUP_EPISODE_S
     reset = cfg.events["reset_getup"].params  # (its library is inside ARM_LOWER already)
     reset["states_path"] = str(rc.QDD_GETUP_REAL_STATES_NPZ)
