@@ -137,10 +137,13 @@ if qdd_v2.V2:
 # --- Running (v2.0 only, resumed from its flat walking): the same policy inputs, a faster gait clock whose
 # swing is longer than its stance, so both feet are up twice a stride (2 x 56 ms) ---
 RUN_REAL_IMU_TASK_ID = "Mjlab-Velocity-Run-QddBipedArmsRealImu"
-RUN_ITERATIONS = 1_500
+RUN_ITERATIONS = 1_000
 RUN_PERIOD_S = 0.56  # 28 policy steps
 RUN_SWING_FRACTION = 0.6
-RUN_STAGES_IT = ((0, (0.3, 0.8)), (300, (0.4, 1.1)), (700, (0.5, 1.4)))  # (iteration, forward speeds m/s)
+# (iteration, forward speeds m/s). Run 1 (from the walking policy, 0.3-0.8, 0.4-1.1 at 300, 0.5-1.4 at 700)
+# learned a fast walk: 1.36 m/s, both feet up 0-4 % of the time. Run 2 resumes it with RUN_FLIGHT_WEIGHT.
+RUN_STAGES_IT = ((0, (0.6, 1.4)),)
+RUN_FLIGHT_WEIGHT = 10.0  # x 20 % of the stride
 RUN_SWING_HEIGHT, RUN_MIN_CLEARANCE = 0.09, 0.05  # m
 RUN_PLAY_SCHEDULE = (
     (0.0, 0.0, 0.0, 0.0),
@@ -339,7 +342,12 @@ def _run(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
     r["track_linear_velocity"].params["std"] = 0.45
     r["track_linear_velocity_fine"].params["std"] = 0.2
     r["follow_lin"].weight = 2.0 * FOLLOW_LIN_WEIGHT
-    r["gait_contact"].weight = 3.0  # the flight is what makes it a run
+    r["gait_contact"].weight = 3.0
+    r["flight"] = RewardTermCfg(  # the flight is what makes it a run
+        func=microduck_mdp.qdd_flight_unloaded,
+        weight=RUN_FLIGHT_WEIGHT,
+        params={"sensor_name": r["gait_contact"].params["sensor_name"], "command_name": "gait"},
+    )
     r["gait_swing_height"].params["swing_height"] = RUN_SWING_HEIGHT
     r["swing_clearance"].params["min_height"] = RUN_MIN_CLEARANCE
     r["foot_swing_height"].params["target_height"] = RUN_SWING_HEIGHT

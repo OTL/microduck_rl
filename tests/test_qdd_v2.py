@@ -47,3 +47,22 @@ def test_v2_robot():
     assert [j for j in got["joints"] if j in want] == want  # the policy's order
     assert abs(got["knee"][1] - 1.92) < 0.02  # 110 deg
     assert {25.0, 50.0, 60.0, 80.0, 100.0, 120.0} <= set(got["legs"])
+
+
+FLIGHT = """
+from types import SimpleNamespace as N
+import torch
+from mjlab_microduck.tasks import mdp
+phase = torch.tensor([[0.05], [0.05], [0.3], [0.55]])
+gait = N(phase=phase, cfg=N(swing_fraction=0.6), active=torch.tensor([True, True, True, False]))
+force = torch.zeros(4, 2, 3)
+force[1, 0, 2] = 5.0 * 9.81  # half the weight on one foot
+env = N(command_manager=N(get_term=lambda n: gait), scene={"feet": N(data=N(force=force))}, _qdd_weight_n=torch.full((4,), 98.1))
+mdp._qdd_gait = lambda env, name: gait
+print([round(float(x), 3) for x in mdp.qdd_flight_unloaded(env, "feet")])
+"""
+
+
+def test_flight_reward_only_in_the_scheduled_flight():
+    r = subprocess.run([sys.executable, "-W", "ignore", "-c", FLIGHT], capture_output=True, text=True)
+    assert r.stdout.strip().endswith("[1.0, 0.5, 0.0, 0.0]"), r.stdout + r.stderr[-1500:]

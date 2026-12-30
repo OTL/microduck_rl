@@ -7888,6 +7888,23 @@ def gait_contact_schedule(
     return match.mean(dim=1)
 
 
+def qdd_flight_unloaded(env: ManagerBasedRlEnv, sensor_name: str, command_name: str = "gait") -> torch.Tensor:
+    """REWARD in [0, 1]: while the clock has BOTH legs in swing, the share of the body weight that
+    the feet do not carry (1 = flight). 0 at any other time. ``gait_contact_schedule`` alone pays a
+    fast walk 90 % of its maximum, and three runs of 500 iterations never left the ground (v2.0,
+    2026-12-30); the force gives a slope towards the flight before the first one happens."""
+    from mjlab.sensor import ContactSensor
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    assert sensor.data.force is not None
+    swing, _, _ = qdd_gait_schedule(env, command_name)
+    if not hasattr(env, "_qdd_weight_n"):
+        ids = env.scene["robot"].indexing.body_ids
+        env._qdd_weight_n = env.sim.model.body_mass[:, ids].sum(dim=1) * 9.81
+    load = torch.linalg.vector_norm(sensor.data.force, dim=-1).sum(dim=1) / env._qdd_weight_n
+    return swing.all(dim=1).float() * (1.0 - torch.clamp(torch.nan_to_num(load, nan=1.0), 0.0, 1.0))
+
+
 def qdd_sole_height(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg,
