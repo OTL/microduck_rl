@@ -1,0 +1,5 @@
+Get-up search on the CPU (code 58e1ebe, 3 processes each; pop 64, ns 8, from the mean of the first search)
+
+A (iteration, best score, share standing: best / elite / mean, seconds)
+
+C (iteration, best score, share standing: best / elite / mean, seconds)
