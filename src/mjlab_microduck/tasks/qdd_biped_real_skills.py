@@ -86,7 +86,8 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, free_arms: bool = False) 
                 arm_joint_kd = 0.0
         else:
             assert a.damping > 0  # both tasks: physics <= 2.5 ms, explicit kd on the legs
-            new["damping"] = R.ANKLE_KD if a.motor == rc.ANKLE_MOTOR else R.LEG_KD
+            if not rc.V2:  # v2.0: the gains of robot/qdd_v2.py are already in
+                new["damping"] = R.ANKLE_KD if a.motor == rc.ANKLE_MOTOR else R.LEG_KD
         acts.append(replace(a, **new))
     robot.articulation = replace(robot.articulation, actuators=tuple(acts))
     robot.spec_fn = partial(R._real_spec, robot.spec_fn, arm_joint_kd, free_arms)
@@ -102,7 +103,7 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, free_arms: bool = False) 
     )
     if play:
         flex.update(
-            kp_range=(1.0, 1.0), kd_range=(1.0, 1.0), stiffness_range=(150.0, 150.0),
+            kp_range=(1.0, 1.0), kd_range=(1.0, 1.0), stiffness_range=(400.0, 400.0) if rc.V2 else (150.0, 150.0),
             soft_factor_range=(0.5, 0.5), backlash_rad_range=(0.002, 0.002), joint_spread=0.0,
         )
     cfg.events["randomize_flex_gains"] = EventTermCfg(

@@ -43,6 +43,7 @@ from mjlab.rl import RslRlModelCfg, RslRlOnPolicyRunnerCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.tasks.velocity import mdp
 
+from mjlab_microduck.robot import qdd_v2
 from mjlab_microduck.robot.qdd_biped_constants import (
     QDD_GETUP_STATES_NPZ,
     STAND_BASE_Z,
@@ -109,6 +110,7 @@ PATH_PROMOTE_WINDOW = 256  # band episodes per decision
 # Standing (getup_standing): torso height at the default pose = STAND_BASE_Z.
 STAND_UP_SCALE = 0.05  # exp(-(1 - cos tilt) / s): 10 deg -> 0.74, 20 deg -> 0.30
 STAND_Z_STD = 0.06  # m
+JOINT_TORQUES_WEIGHT = -1.0e-4
 LYING_Z = 0.05  # m, torso origin height lying flat (getup_progress zero)
 
 # Weights. Progress pays at most ~2 x PROGRESS_WEIGHT over a whole get-up;
@@ -160,6 +162,9 @@ BODY_FRICTION_RANGE = (0.3, 1.0)  # PA12 / TPU on tiles .. carpet
 # ~1/3 of the episodes here before any get-up was found (stood 15 %): a deep
 # knee fold is what getting up needs, so the explorer must survive touching it.
 KNEE_LIMIT_TERMINATION_TOL = 0.6  # rad
+if qdd_v2.V2:  # mochi v2.0: lengths x1.665, weight x1.55, torques x2.58
+    STAND_Z_STD, BODY_IMPACT_THRESHOLD = 0.10, 230.0
+    JOINT_TORQUES_WEIGHT = JOINT_TORQUES_WEIGHT / qdd_v2.TORQUE**2
 
 # Play / export video: these library states in this order, one per env.
 PLAY_EPISODE_S = 14.0
@@ -218,7 +223,7 @@ def make_qdd_biped_getup_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     keep = {"action_rate_l2", "joint_torques", "dof_pos_limits", "self_collisions", "knee_limit"}
     cfg.rewards = {k: v for k, v in cfg.rewards.items() if k in keep}
     cfg.rewards["action_rate_l2"].weight = -0.01  # ramped by the curriculum below
-    cfg.rewards["joint_torques"].weight = -1.0e-4
+    cfg.rewards["joint_torques"].weight = JOINT_TORQUES_WEIGHT
     sense = {"stand_z": STAND_BASE_Z, "sensor_name": feet_ground_cfg.name}
     cfg.rewards["getup_progress"] = RewardTermCfg(
         func=microduck_mdp.getup_progress,

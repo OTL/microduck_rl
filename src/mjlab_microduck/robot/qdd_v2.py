@@ -28,6 +28,7 @@ ARMS_JSON = DIR / "v2_arms.json"
 JUMP_SPEC = "hop_v2"  # skills/hop_v2.json
 HAS_JUMP = not V2 or (DIR / "skills" / f"{JUMP_SPEC}.json").exists()
 GETUP_DEMO_NPZ, GETUP_ROLL_NPZ, GETUP_STATES_NPZ = (DIR / f"getup_{n}_v2.npz" for n in ("demo", "roll", "states"))
+GETUP_FALLS_NPZ = DIR / "getup_falls_v2.npz"  # scripts/qdd_getup_states.py, what the search starts from
 HAS_GETUP = not V2 or GETUP_DEMO_NPZ.exists()
 
 LEG_JOINTS = ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch")

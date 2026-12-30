@@ -62,6 +62,9 @@ DEMO_DT = 0.02  # s between demo frames (scripts/qdd_getup_search/export_traj.py
 # --arms: the model with arms (robot/qdd_biped_constants.py add_arms); joints =
 # legs then l/r shoulder pitch + elbow. Set in main() before the worker pool forks.
 ARMS = False
+# place in a leg's five joints; how much faster / higher v2.0 falls (robot/qdd_v2.py)
+PITCH, ROLL, YAW = (0, 1, 2) if rc.V2 else (2, 1, 0)
+SPEED, LENGTH = (rc.qdd_v2.TIME, rc.qdd_v2.LENGTH) if rc.V2 else (1.0, 1.0)
 
 
 def joint_names() -> tuple:
@@ -94,6 +97,8 @@ def build_model() -> mujoco.MjModel:
 
 
 def _gains(m: mujoco.MjModel):
+    if rc.V2:
+        return tuple(np.array([rc.qdd_v2.joint(n)[i] for n in joint_names()]) for i in (2, 3, 4))
     kp, kd, eff = [], [], []
     for n in joint_names():
         a = (
@@ -113,7 +118,7 @@ def _gains(m: mujoco.MjModel):
 
 def _default_q() -> np.ndarray:
     k = math.radians(rc.CROUCH_KNEE_DEG)
-    one = [0.0, 0.0, -k / 2, k, -k / 2]
+    one = [-k / 2, 0.0, 0.0, k, -k / 2] if rc.V2 else [0.0, 0.0, -k / 2, k, -k / 2]
     return np.array(one * 2 + [0.0] * (nj() - 10))
 
 
@@ -142,7 +147,7 @@ def _tilt_deg(d: mujoco.MjData) -> float:
 
 def _knee_ok(q: np.ndarray, tol: float) -> bool:
     for s in (0, 5):
-        if q[s + 3] > rc.knee_max(q[s + 2]) + tol:
+        if q[s + 3] > rc.knee_max(q[s + PITCH]) + tol:
             return False
     return True
 
@@ -158,24 +163,26 @@ def simulate(seed: int, kind: str, m: mujoco.MjModel):
     if kind == "drop":
         q = rng.uniform(lo, hi)
         for s in (0, 5):
-            q[s + 3] = min(q[s + 3], rc.knee_max(q[s + 2]) - 0.02)
+            q[s + 3] = min(q[s + 3], rc.knee_max(q[s + PITCH]) - 0.02)
         quat = rng.normal(size=4)
         quat /= np.linalg.norm(quat)
-        d.qpos[:3] = [0, 0, 0.45]
+        d.qpos[:3] = [0, 0, 0.45 * LENGTH]
         d.qpos[3:7] = quat
         d.qpos[qadr:] = q
         d.qvel[:6] = rng.uniform(-1, 1, 6) * [0.3, 0.3, 0.3, 2, 2, 2]
         damping, target = True, q.copy()
     elif kind == "crouch":
-        knee = math.radians(rng.uniform(60, 120))
+        knee = math.radians(rng.uniform(60, 105 if rc.V2 else 120))
         target = np.zeros(nj())
         target[10:] = rng.uniform(-0.3, 0.3, nj() - 10)  # arms (if any) near hanging
         for s in (0, 5):
             hp = -knee / 2 + rng.uniform(-0.5, 0.3)
             target[s : s + 5] = [rng.uniform(-0.1, 0.1), rng.uniform(-0.1, 0.1), hp, knee, -knee / 2 + rng.uniform(-0.3, 0.3)]
+            if rc.V2:
+                target[s : s + 3] = target[[s + 2, s + 1, s]]
         target = np.clip(target, lo + 0.02, hi - 0.02)
         for s in (0, 5):
-            target[s + 3] = min(target[s + 3], rc.knee_max(target[s + 2]) - 0.02)
+            target[s + 3] = min(target[s + 3], rc.knee_max(target[s + PITCH]) - 0.02)
         tilt_axis = rng.normal(size=3) * [1, 1, 0] + [1e-9, 0, 0]
         d.qpos[:3] = [0, 0, rc.STAND_BASE_Z + 0.002]
         d.qpos[3:7] = _quat_from_axis_angle(tilt_axis, math.radians(rng.uniform(0, 25)))
@@ -188,7 +195,7 @@ def simulate(seed: int, kind: str, m: mujoco.MjModel):
             target = q0 + rng.uniform(-0.35, 0.35, nj())
             target = np.clip(target, lo + 0.02, hi - 0.02)
             for s in (0, 5):
-                target[s + 3] = float(np.clip(target[s + 3], 0.1, rc.knee_max(target[s + 2]) - 0.02))
+                target[s + 3] = float(np.clip(target[s + 3], 0.1, rc.knee_max(target[s + PITCH]) - 0.02))
         d.qpos[:3] = [0, 0, rc.STAND_BASE_Z + 0.002]
         tilt_axis = rng.normal(size=3) * [1, 1, 0]
         tilt = math.radians(rng.uniform(0, 15)) if kind == "stride" else 0.0
@@ -203,6 +210,7 @@ def simulate(seed: int, kind: str, m: mujoco.MjModel):
             d.qfrc_applied[6:] = tau
             mujoco.mj_step(m, d)
         v = rng.uniform(0.8, 2.0) if kind == "push" else rng.uniform(0.3, 1.5)
+        v *= SPEED
         ang = rng.uniform(0, 2 * math.pi)
         d.qvel[0] += v * math.cos(ang)
         d.qvel[1] += v * math.sin(ang)
@@ -253,8 +261,8 @@ def _swap_lr(j: np.ndarray) -> np.ndarray:
     (pitch axes) swapped."""
     l, r = j[:5].copy(), j[5:10].copy()
     for leg in (l, r):
-        leg[0] *= -1  # hip yaw
-        leg[1] *= -1  # hip roll
+        leg[YAW] *= -1
+        leg[ROLL] *= -1
     out = np.r_[r, l]
     if len(j) > 10:
         out = np.r_[out, j[12:14], j[10:12]]
@@ -318,7 +326,7 @@ def sample_path_states(path: Path, n: int, seed: int, m: mujoco.MjModel):
             q, vw = _mirror(q, vw)
         q[7:] = np.clip(q[7:] + rng.normal(0, 0.03, nj()), lo, hi)
         for s in (0, 5):
-            q[7 + s + 3] = min(q[7 + s + 3], rc.knee_max(q[7 + s + 2]))
+            q[7 + s + 3] = min(q[7 + s + 3], rc.knee_max(q[7 + s + PITCH]))
         vw *= rng.uniform(0.8, 1.2)
         d.qpos[:] = q
         q[2] += _floor_lift(m, d)  # a demo made on another arm length can go into the floor
@@ -394,7 +402,7 @@ def bridge_state(anchor_q: np.ndarray, fall_q: np.ndarray, alpha: float, m: mujo
     quat = _slerp(qa, qf, alpha)
     target = np.clip((1 - alpha) * anchor_q[7:] + alpha * fall_q[7:], lo, hi)
     for s in (0, 5):
-        target[s + 3] = min(target[s + 3], rc.knee_max(target[s + 2]) - 0.02)
+        target[s + 3] = min(target[s + 3], rc.knee_max(target[s + PITCH]) - 0.02)
     d.qpos[3:7] = quat
     d.qpos[7:] = target
     d.qpos[2] = 0.5

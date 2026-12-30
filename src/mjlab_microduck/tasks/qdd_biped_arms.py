@@ -531,6 +531,13 @@ JUMP_ARM_SWING_KEYS = {
     ),
     r".*_elbow": ((0.0, ARM_WALK_ELBOW0), (2.6, ARM_WALK_ELBOW0)),
 }
+_V2_JUMP_ARMS = qdd_v2.DIR / "skills" / "hop_v2_arms.json"
+if qdd_v2.V2 and _V2_JUMP_ARMS.exists():  # the swing found with the jump (scripts/qdd_v2_jump_search.py)
+    _add = json.loads(_V2_JUMP_ARMS.read_text())["shoulder_add"]
+    JUMP_ARM_SWING_KEYS = {
+        r".*_shoulder_pitch": tuple((t, ARM_WALK_SHOULDER0 + v) for t, v in _add),
+        r".*_elbow": ((0.0, ARM_WALK_ELBOW0), (_add[-1][0], ARM_WALK_ELBOW0)),
+    }
 JUMP_ARM_SWING_STD = 0.5  # rad: a guide, the policy may change the swing
 JUMP_ARM_SWING_WEIGHT = 1.0
 

@@ -560,6 +560,12 @@ QDD_GETUP_ARMS_ROLL_NPZ: Path = Path(os.path.dirname(__file__)) / "qdd_biped" / 
 QDD_GETUP_REAL_DEMO_NPZ: Path = Path(os.path.dirname(__file__)) / "qdd_biped" / "getup_demo_traj_arms_real.npz"
 QDD_GETUP_REAL_ROLL_NPZ: Path = Path(os.path.dirname(__file__)) / "qdd_biped" / "getup_roll_ref_arms_real.npz"
 QDD_GETUP_REAL_STATES_NPZ: Path = Path(os.path.dirname(__file__)) / "qdd_biped" / "getup_states_arms_real.npz"
+if V2:
+    QDD_GETUP_REAL_DEMO_NPZ = qdd_v2.GETUP_DEMO_NPZ
+    QDD_GETUP_REAL_ROLL_NPZ = qdd_v2.GETUP_ROLL_NPZ
+    QDD_GETUP_REAL_STATES_NPZ = qdd_v2.GETUP_STATES_NPZ
+    QDD_GETUP_ARMS_STATES_NPZ = qdd_v2.GETUP_FALLS_NPZ
+    QDD_GETUP_ARMS_DEMO_NPZ, QDD_GETUP_ARMS_ROLL_NPZ = QDD_GETUP_REAL_DEMO_NPZ, QDD_GETUP_REAL_ROLL_NPZ
 QDD_GETUP_ARMS_POLICY_IO_JSON: Path = Path(os.path.dirname(__file__)) / "qdd_biped" / "policy_io_getup_arms.json"
 
 

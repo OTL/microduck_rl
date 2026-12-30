@@ -133,6 +133,7 @@ MOTOR_V_BUS_RANGE = (19.5, 24.0)  # V: low battery under load .. full pack
 MOTOR_STRENGTH_RANGE = (0.9, 1.1)  # torque constant / driver current calibration
 if qdd_v2.V2:
     MOTOR_V_BUS_RANGE, MOTOR_STRENGTH_RANGE = qdd_v2.V_RANGE, qdd_v2.STRENGTH_RANGE
+    TORSO_HEIGHT_STD, FLIGHT_HEIGHT_STD, FLIGHT_VZ_STD = 0.033, 0.025, 0.4
 PUSH_RANGE = (-0.15, 0.15)  # m/s (walking: 0.3; a planted-feet skill should not need a step)
 SETTLE_EXTRA_S = 1.0  # episode_length_s = total + this (skill_done ends it at total)
 # --- Feed-forward (reference table) skills --------------------------------------------
@@ -260,6 +261,8 @@ def make_qdd_biped_skill_env_cfg(spec_path=None, play: bool = False) -> ManagerB
 
     # --- Terminations ------------------------------------------------------------------
     cfg.terminations["fell_over"].params["limit_angle"] = math.radians(FALL_TILT_DEG)
+    if qdd_v2.V2 and jump:
+        cfg.terminations["torso_low"].params["minimum_height"] = 0.25  # its crouch goes to 0.32 m
     cfg.terminations["skill_done"] = TerminationTermCfg(
         func=microduck_mdp.skill_done, time_out=True, params={"command_name": "skill"}
     )
