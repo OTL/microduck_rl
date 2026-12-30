@@ -101,6 +101,8 @@ HIP_PITCH_BACK = math.radians(35.0)  # rad (was 40 deg): the new thigh cover and
 if qdd_v2.V2:  # nothing is measured yet: v1.1's flex and delays scaled up, wide ranges
     BUS_LIMIT_A = qdd_v2.BUS_LIMIT_A
     FLEX_STIFFNESS_RANGE = (200.0, 1000.0)
+    # from one step less than v1.1: the light joints (hip yaw, elbow) of the controller were 3 - 6 ms ahead of the training
+    COMMAND_DELAY_STEPS = (0, 3)
     IMU_FLEX_STIFFNESS_RANGE = FLEX_STIFFNESS_RANGE  # the Imu tasks are the ones that match the controller
 TORSO_COM_RANGE = {0: (-0.025, 0.025), 1: (-0.015, 0.015), 2: (-0.02, 0.03)}  # m
 
@@ -213,7 +215,8 @@ def _real_spec(inner, arm_joint_kd: float = ARM_KD, free_arms: bool = False):
 def _leg_gains(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
     """The robot's kd and delays on the legs, before add_arms_to_env_cfg copies them."""
     robot = cfg.scene.entities["robot"]
-    lo, hi = (2, 2) if play else COMMAND_DELAY_STEPS
+    mid = sum(COMMAND_DELAY_STEPS) // 2
+    lo, hi = (mid, mid) if play else COMMAND_DELAY_STEPS
     acts = tuple(
         replace(
             a,

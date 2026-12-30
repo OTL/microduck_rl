@@ -275,7 +275,7 @@ def export(x) -> None:
     dur = 2.9
     spec = json.loads((skills / "hop.json").read_text())
     spec.update(
-        name="hop_v2", reference_table="hop_v2_ref.json", duration_s=dur, settle_s=0.6,
+        name="hop_v2", reference_table="hop_v2_ref.json", duration_s=dur, settle_s=2.0,
         description=f"v2.0 の両足ジャンプ: 膝 {deg(ks[2][1])['knee']} 度までしゃがみ、重心を約 {100 * info['rise']:.0f} cm、足裏を約 "
         f"{100 * info['clear']:.0f} cm 上げる。元の動きは scripts/qdd_v2_jump_search.py。方策はその補正だけを学ぶ。",
         contact=[dict(t=0.0, feet="both"), dict(t=round(t0, 3), feet="none"), dict(t=round(t1, 3), feet="both")],
@@ -284,7 +284,7 @@ def export(x) -> None:
         + [dict(t=dur, note="standing again")],
     )  # fmt: skip
     spec["flight"] = dict(
-        com_rise_m=min(round(info["rise"], 3), 0.1), max_takeoff_speed_mps=1.4, max_landing_load_mg=4.0, toe_first=False
+        com_rise_m=min(round(info["rise"], 3), 0.1), max_takeoff_speed_mps=1.2, max_landing_load_mg=4.0, toe_first=False
     )
     # torques are 2.6 x v1.1's, the power 2 x
     spec["reward_weights"].update(joint_torques=5.0e-5, joint_power=5.0e-4)

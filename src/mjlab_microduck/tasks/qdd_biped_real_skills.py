@@ -58,6 +58,8 @@ JUMP_ENTRY_FADE_S = 0.4  # robot.toml [skills] entry_fade_s
 # robot really stands)
 JUMP_START_OFFSET = {r".*_hip_pitch": 0.1927, r".*_knee": -0.3854, r".*_ankle_pitch": 0.1927}  # rad
 JUMP_ACTION_RATE_SCALE = 2.0
+JUMP_FLEX_V2 = (150.0, 600.0)  # Nm/rad
+JUMP_PUSH_INTERVAL_S = (1.9, 3.5)
 # The controller's lower limits of the arms: no mechanical stop there (R.ARM_FREE_RANGE), so a
 # hand that is leaned on can push the arm beyond; 0.2 rad further is a joint-limit fault.
 ARM_LOWER = {r".*_shoulder_pitch": R.SHOULDER_FORWARD, r".*_elbow": 0.0}  # rad
@@ -193,6 +195,16 @@ def make_qdd_biped_jump_real_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg
     act.entry_fade_s = JUMP_ENTRY_FADE_S
     sk = cfg.commands["skill"]
     sk.start_pose_offset = dict(JUMP_START_OFFSET)
+    if rc.V2:
+        sk.leg_segment_m = 0.5 * (rc.qdd_v2.THIGH + rc.qdd_v2.SHANK)
+        if not play:
+            # Run 1 stood after the landing here and fell 4 / 4 on the controller once the legs flexed (400 / 210
+            # Nm/rad, hips and knees; rigid legs were fine): train around those, not mostly above them
+            cfg.events["randomize_flex_gains"].params["stiffness_range"] = JUMP_FLEX_V2
+            # pushes after the landing (1.74 s) instead of 3 - 6 s, when the skill was nearly over
+            cfg.events["push_robot"].interval_range_s = JUMP_PUSH_INTERVAL_S
+        # it flew 20 cm instead of the planned 11 and landed 0.13 s late: nothing for more than the plan
+        cfg.rewards["foot_clearance"].params["cap"] = 1.0
     if play:
         (sk.start_pose_scale, sk.start_pose_noise) = ((1.0, 1.0), 0.0)
     cfg.rewards["action_rate_l2"].weight *= JUMP_ACTION_RATE_SCALE

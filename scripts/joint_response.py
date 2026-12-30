@@ -3,7 +3,7 @@ the robo repo's sim_bridge/tools/response_check.py.
 
     uv run scripts/joint_response.py TASK_ID OUT.json [--num-envs 128]
 
-The torso is clamped in the air, the targets of hip pitch, knee and ankle are sines with the
+The torso is clamped in the air, the targets of hip pitch, knee and ankle (v2.0: all joints) are sines with the
 task's own target path; per joint and frequency: gain and delay from the target to the encoder reading the
 controller has when it makes that target, over the task's range of delays, gains and flex
 (2 / 50 / 98 %), and the same for the joint speed the policy sees (gain over 2 pi f). Jump run 2
@@ -27,7 +27,9 @@ from mjlab_microduck.tasks.mdp import qdd_encoder_joint_pos
 FREQS = (3.125, 7.8125, 12.5, 18.75)  # Hz: whole periods in the 0.64 s gait clock of the robo half
 if qdd_v2.V2:  # v2.0: a 0.82 s clock
     FREQS = tuple(round(k / 0.82, 4) for k in (3, 7, 10, 15))
-JOINTS = ("hip_pitch", "knee", "ankle_pitch")
+JOINTS: tuple[str, ...] = ("hip_pitch", "knee", "ankle_pitch")
+if qdd_v2.V2:  # every kind of joint: the hip roll shook on the controller, and nobody had looked at it
+    JOINTS += ("hip_roll", "hip_yaw", "shoulder_pitch", "elbow")
 AMPLITUDE = 0.05  # rad
 POLICY_DT = 0.02  # the robo half ramps between 50 Hz points
 T_FIT, T_END = 0.6, 1.9

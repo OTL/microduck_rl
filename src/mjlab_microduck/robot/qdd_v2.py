@@ -59,18 +59,18 @@ MOTORS = {
     "el05": dict(rpm=(100, 430), nm=(6, 0), copper=4.6),
 }
 ANKLE_RATIO = 1.47  # ankle torque / motor torque (crank 34 mm, lever 50 mm)
-# kd: a delayed speed term shakes the rotor against the flex of the leg when kd x delay / rotor inertia passes
-# about pi / 2 (v1.1 hummed, robo L164 / L170). 1.5 ms inside the RobStride driver is ASSUMED (SteadyWin: 2.25 ms
+# kd: a delayed speed term shakes the rotor J against the flex K of the leg when w x delay passes about pi / 2 at
+# the w where J w^2 - K - kp = kd w (v1.1 hummed, robo L164 / L170; the v2.0 hip roll with kd 0.9 in the sim). 1.5 ms inside the RobStride driver is ASSUMED (SteadyWin: 2.25 ms
 # measured), so the light RS00 and EL05 rotors get little kd. Measure both on the first motor, then raise them.
 # joint -> (motor, gear between motor and joint, kp, kd, peak torque at the joint)
 JOINTS = {
     "hip_pitch": ("rs02", 1.0, 100.0, 2.5, 17.0),
-    "hip_roll": ("rs00", 1.0, 80.0, 0.9, 14.0),
-    "hip_yaw": ("rs00", 1.0, 60.0, 0.8, 14.0),
+    "hip_roll": ("rs00", 1.0, 80.0, 0.4, 14.0),
+    "hip_yaw": ("rs00", 1.0, 60.0, 0.4, 14.0),
     "knee": ("rs06", 1.0, 120.0, 3.0, 36.0),
     "ankle_pitch": ("rs00", ANKLE_RATIO, 50.0, 1.0, 14.0 * ANKLE_RATIO),
-    "shoulder_pitch": ("el05", 1.0, 25.0, 0.4, 6.0),
-    "elbow": ("el05", 1.0, 25.0, 0.4, 6.0),
+    "shoulder_pitch": ("el05", 1.0, 25.0, 0.2, 6.0),
+    "elbow": ("el05", 1.0, 25.0, 0.2, 6.0),
 }
 ANKLE_RATED_NM = 5.0 * ANKLE_RATIO
 

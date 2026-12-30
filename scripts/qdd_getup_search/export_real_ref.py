@@ -52,7 +52,7 @@ def main():
     x, nk = f["best"], int(f["nk"])
     rng = np.random.default_rng(0)
     starts, par = C.fall_starts(r, prone=True), C.params(rng, a.runs)
-    par[0] = (0.9, 160.0, 0.0, 1.0, 22.0)
+    par[0] = (0.9, 400.0, 0.0, 1.0, 43.0) if rc.V2 else (0.9, 160.0, 0.0, 1.0, 22.0)
     runs = []
     for p in par:
         _, ok, fr = C.rollout((x, nk, "stand", starts[rng.integers(len(starts))], p), record=True)
