@@ -1,5 +1,13 @@
 Get-up search on the CPU (code 58e1ebe, 3 processes each; pop 64, ns 8, from the mean of the first search)
 
 A (iteration, best score, share standing: best / elite / mean, seconds)
+0 best 9.43 ok 0.50 elite 0.45 mu 0.50 91 s
+5 best 12.82 ok 0.75 elite 0.75 mu 0.62 546 s
+10 best 9.59 ok 0.50 elite 0.50 mu 0.50 998 s
+15 best 15.06 ok 1.00 elite 0.95 mu 1.00 1450 s
 
 C (iteration, best score, share standing: best / elite / mean, seconds)
+0 best 8.72 ok 0.38 elite 0.08 mu 0.38 90 s
+5 best 11.14 ok 0.62 elite 0.53 mu 0.62 539 s
+10 best 13.60 ok 0.88 elite 0.70 mu 0.75 989 s
+15 best 9.60 ok 0.50 elite 0.50 mu 0.38 1434 s
