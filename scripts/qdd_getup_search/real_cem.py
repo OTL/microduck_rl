@@ -13,7 +13,7 @@ needs the arms at -3.3 rad. Goals:
   lunge  as stand, but left and right on their own (12 values per key): one foot after the other
 
 Every candidate is scored on --ns falls with friction 0.6-1.2, flex 80-400 Nm/rad, kp +-8 %,
-20-24 V and 0-0.15 kg more on each shank.
+20-24 V and 0-0.15 kg more on each shank. v2.0 (QDD_ROBOT=v2): its own ranges and build_spread().
 
   uv run python scripts/qdd_getup_search/real_cem.py stand --init KEYS.npz --out logs/getup_real/stand.npz
   uv run python scripts/qdd_getup_search/real_cem.py roll --init KEYS.npz --out logs/getup_real/roll.npz
@@ -217,7 +217,8 @@ def progress(r: Robot, d: mujoco.MjData, goal: str) -> float:
 
 def rollout(job, record: bool = False):
     """(score, ok, qpos / qvel every 20 ms when recorded)."""
-    x, nk, goal, start, (friction, flex, mass, kp_scale, volt, delay, strength, hand) = job
+    x, nk, goal, start, (friction, flex, mass, kp_scale, volt, delay, strength, hand, build) = job
+    bias, com, rub, rotor = build or (np.zeros(14), np.zeros(3), 1.0, 1.0)
     r: Robot = G["r"]
     r.strength = strength
     m = r.m
@@ -225,7 +226,11 @@ def rollout(job, record: bool = False):
     kp = r.kp * kp_scale
     gain = 1.0 / (1.0 + kp / np.where(r.ankle, 0.5 * flex, flex))
     kp, kd = kp * gain, r.kd * gain
-    saved = m.geom_friction.copy(), m.body_mass.copy(), m.body_inertia.copy()
+    keep = ("geom_friction", "body_mass", "body_inertia", "body_ipos", "dof_frictionloss", "dof_armature")
+    saved = [getattr(m, k).copy() for k in keep]
+    m.body_ipos[r.torso] += com
+    m.dof_frictionloss[r.va] *= rub
+    m.dof_armature[r.va] *= rotor
     m.geom_friction[:, 0] *= friction
     if V2:  # the hands' own (the floor's 1.0 won before, and the found push-off slipped in the training environment)
         m.geom_friction[r.hands, 0] = hand
@@ -236,7 +241,7 @@ def rollout(job, record: bool = False):
     d = mujoco.MjData(m)
     d.qpos[:] = start
     mujoco.mj_forward(m, d)
-    q0 = d.qpos[r.qa].copy()
+    q0 = d.qpos[r.qa] + bias  # what the encoders read
     prev = (q0.copy(), np.zeros(14))
     cmds = [q0.copy()] * (delay + 1)
     n = int(round((PREP_S + durs.sum() + HOLD_S) / DT))
@@ -245,7 +250,7 @@ def rollout(job, record: bool = False):
         frames.append((d.qpos.copy(), d.qvel.copy()))
     for i in range(n):
         cmds = cmds[1:] + [reference(keys, durs, q0, i * DT)]
-        now = d.qpos[r.qa].copy(), d.qvel[r.va].copy()
+        now = d.qpos[r.qa] + bias, d.qvel[r.va].copy()
         tau = r.torque(cmds[0], *prev, kp, kd, now[1], volt)
         prev = now
         d.qfrc_applied[r.va] = tau
@@ -259,7 +264,8 @@ def rollout(job, record: bool = False):
                 frames.append((d.qpos.copy(), d.qvel.copy()))
             if not np.isfinite(d.qpos).all() or np.abs(d.qvel).max() > 200:
                 break
-    m.geom_friction[:], m.body_mass[:], m.body_inertia[:] = saved
+    for k, v in zip(keep, saved):
+        getattr(m, k)[:] = v
     if not np.isfinite(d.qpos).all():
         return -10.0, False, frames
     speed = float(np.linalg.norm(d.qvel[:6]))
@@ -292,6 +298,19 @@ def fall_starts(r: Robot, prone: bool) -> np.ndarray:
     return out
 
 
+def build_spread(rng) -> tuple:
+    """What no two robots share, as the training spreads it: encoder zeros, centre of mass of the
+    torso, joint friction, rotor inertia. A get-up found without it stood 30 of 40 falls in the
+    training environment without these events and 14 of 40 with them (the zeros and the centre of
+    mass did it)."""
+    return (
+        rng.uniform(-0.03, 0.03, 14),
+        rng.uniform([-0.025, -0.015, -0.02], [0.025, 0.015, 0.03]),
+        rng.uniform(0.5, 2.0),
+        rng.uniform(0.6, 1.6),
+    )
+
+
 def params(rng, n: int) -> list[tuple]:
     return [
         (
@@ -303,6 +322,7 @@ def params(rng, n: int) -> list[tuple]:
             int(rng.integers(3, 9)) if V2 else COMMAND_DELAY_STEPS,
             rng.uniform(*V2_STRENGTH) if V2 else 1.0,
             rng.uniform(0.35, 1.0) if V2 else 1.0,
+            build_spread(rng) if V2 else None,
         )
         for _ in range(n)
     ]
@@ -315,6 +335,7 @@ def main():
     ap.add_argument("--out", type=Path)
     ap.add_argument("--mjcf", nargs="+", default=["train"], help="models the falls are shared between")
     ap.add_argument("--eval", action="store_true")
+    ap.add_argument("--key", choices=("best", "mu"), default="best", help="of --init")
     ap.add_argument("--n", type=int, default=48, help="falls of --eval")
     ap.add_argument("--pop", type=int, default=48)
     ap.add_argument("--ns", type=int, default=5)
@@ -326,7 +347,7 @@ def main():
     _init(*a.mjcf)
     starts = [fall_starts(r, prone=a.goal != "roll") for r in G["all"]]
     f = np.load(a.init)
-    mu, nk = f["best"].copy(), int(f["nk"])
+    mu, nk = f[a.key].copy(), int(f["nk"])
     rng = np.random.default_rng(a.seed)
     with Pool(a.procs, _init, a.mjcf) as pool:
 
