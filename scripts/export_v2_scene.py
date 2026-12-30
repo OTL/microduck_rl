@@ -1,7 +1,7 @@
-"""The v2.0 robot (robot/qdd_v2.py) as one MuJoCo scene for the robo repo's sim_bridge (mochi2/sim/scene_v2.xml):
+"""The v2.0 robot (robot/qdd_v2.py) as one MuJoCo scene for the robo repo's sim_bridge (mochi2/robot/scene_v2.xml):
 torque actuators clamped at the motors' peaks, the sensors bridge.py reads, a floor.
 
-    QDD_ROBOT=v2 uv run scripts/export_v2_scene.py ~/robo/mochi2/sim/scene_v2.xml
+    QDD_ROBOT=v2 uv run scripts/export_v2_scene.py ~/robo/mochi2/robot/scene_v2.xml
 """
 
 import sys
