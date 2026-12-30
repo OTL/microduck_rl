@@ -283,6 +283,8 @@ for _task_id, _make_cfg, _kw, _rl_cfg, _robot_cfg in _BACKLASH_TASKS:
 
 # QDD biped (a different robot: 5.66 kg, 10 QDD joints) — flat-ground velocity
 # tracking. Own obs layout (41-D actor incl. gait clock), not part of the microduck 61-D family.
+from mjlab_microduck.robot import qdd_v2 as _qdd_v2
+
 from .qdd_biped_velocity_env_cfg import (
     make_qdd_biped_velocity_env_cfg,
     policy_io_onnx_metadata as _qdd_policy_io_onnx_metadata,
@@ -469,23 +471,25 @@ class QddSkillOnPolicyRunner(MicroduckOnPolicyRunner):
             print(f"[WARN] skill ONNX metadata failed: {e}")
 
 
-register_mjlab_task(
-    task_id=_QDD_SKILL_TASK_ID,
-    env_cfg=make_qdd_biped_skill_env_cfg(),
-    play_env_cfg=make_qdd_biped_skill_env_cfg(play=True),
-    rl_cfg=QddSkillRlCfg,
-    runner_cls=QddSkillOnPolicyRunner,
-)
+if _qdd_v2.HAS_JUMP:
+    register_mjlab_task(
+        task_id=_QDD_SKILL_TASK_ID,
+        env_cfg=make_qdd_biped_skill_env_cfg(),
+        play_env_cfg=make_qdd_biped_skill_env_cfg(play=True),
+        rl_cfg=QddSkillRlCfg,
+        runner_cls=QddSkillOnPolicyRunner,
+    )
 
 # Jump skill (spec schema 2 with a flight phase): its own task id so yatai trains it
 # without $QDD_SKILL_SPEC (skills/hop.json).
-register_mjlab_task(
-    task_id=_QDD_JUMP_TASK_ID,
-    env_cfg=make_qdd_biped_skill_env_cfg(_QDD_JUMP_SPEC),
-    play_env_cfg=make_qdd_biped_skill_env_cfg(_QDD_JUMP_SPEC, play=True),
-    rl_cfg=QddJumpRlCfg,
-    runner_cls=QddSkillOnPolicyRunner,
-)
+if _qdd_v2.HAS_JUMP:
+    register_mjlab_task(
+        task_id=_QDD_JUMP_TASK_ID,
+        env_cfg=make_qdd_biped_skill_env_cfg(_QDD_JUMP_SPEC),
+        play_env_cfg=make_qdd_biped_skill_env_cfg(_QDD_JUMP_SPEC, play=True),
+        rl_cfg=QddJumpRlCfg,
+        runner_cls=QddSkillOnPolicyRunner,
+    )
 
 
 # QDD biped WITH ARMS (tasks/qdd_biped_arms.py): walking, rough walking, the jump
@@ -713,63 +717,68 @@ register_mjlab_task(
     ),
     runner_cls=QddRoughRealImuOnPolicyRunner,
 )
-register_mjlab_task(
-    task_id=_QDD_JUMP_ARMS_TASK_ID,
-    env_cfg=make_qdd_biped_jump_arms_env_cfg(),
-    play_env_cfg=make_qdd_biped_jump_arms_env_cfg(play=True),
-    rl_cfg=_arms_rl(QddJumpRlCfg, experiment_name="qdd_jump_arms", run_name="qdd_jump_arms"),
-    runner_cls=QddSkillArmsOnPolicyRunner,
-)
-register_mjlab_task(
-    task_id=_QDD_JUMP_ARMSWING_TASK_ID,
-    env_cfg=make_qdd_biped_jump_armswing_env_cfg(),
-    play_env_cfg=make_qdd_biped_jump_armswing_env_cfg(play=True),
-    rl_cfg=_arms_rl(QddJumpRlCfg, experiment_name="qdd_jump_armswing", run_name="qdd_jump_armswing"),
-    runner_cls=QddSkillArmSwingOnPolicyRunner,
-)
-register_mjlab_task(
-    task_id=_QDD_GETUP_ARMS_TASK_ID,
-    env_cfg=make_qdd_biped_getup_arms_env_cfg(),
-    play_env_cfg=make_qdd_biped_getup_arms_env_cfg(play=True),
-    rl_cfg=replace(QddBipedGetupRlCfg, experiment_name="qdd_biped_getup_arms" + _ARMS_SUFFIX, run_name="qdd_biped_getup_arms"),
-    runner_cls=QddBipedGetupArmsOnPolicyRunner,
-)
-register_mjlab_task(
-    task_id=_QDD_GETUP_SUPINE_ARMS_TASK_ID,
-    env_cfg=make_qdd_biped_getup_supine_arms_env_cfg(),
-    play_env_cfg=make_qdd_biped_getup_supine_arms_env_cfg(play=True),
-    rl_cfg=replace(
-        QddBipedGetupRlCfg,
-        actor=replace(
-            QddBipedGetupRlCfg.actor,
-            distribution_cfg={
-                **QddBipedGetupRlCfg.actor.distribution_cfg,
-                "init_std": _QDD_GETUP_SUPINE_INIT_STD,
-            },
+if _qdd_v2.HAS_JUMP:
+    register_mjlab_task(
+        task_id=_QDD_JUMP_ARMS_TASK_ID,
+        env_cfg=make_qdd_biped_jump_arms_env_cfg(),
+        play_env_cfg=make_qdd_biped_jump_arms_env_cfg(play=True),
+        rl_cfg=_arms_rl(QddJumpRlCfg, experiment_name="qdd_jump_arms", run_name="qdd_jump_arms"),
+        runner_cls=QddSkillArmsOnPolicyRunner,
+    )
+if _qdd_v2.HAS_JUMP:
+    register_mjlab_task(
+        task_id=_QDD_JUMP_ARMSWING_TASK_ID,
+        env_cfg=make_qdd_biped_jump_armswing_env_cfg(),
+        play_env_cfg=make_qdd_biped_jump_armswing_env_cfg(play=True),
+        rl_cfg=_arms_rl(QddJumpRlCfg, experiment_name="qdd_jump_armswing", run_name="qdd_jump_armswing"),
+        runner_cls=QddSkillArmSwingOnPolicyRunner,
+    )
+if _qdd_v2.HAS_GETUP:
+    register_mjlab_task(
+        task_id=_QDD_GETUP_ARMS_TASK_ID,
+        env_cfg=make_qdd_biped_getup_arms_env_cfg(),
+        play_env_cfg=make_qdd_biped_getup_arms_env_cfg(play=True),
+        rl_cfg=replace(QddBipedGetupRlCfg, experiment_name="qdd_biped_getup_arms" + _ARMS_SUFFIX, run_name="qdd_biped_getup_arms"),
+        runner_cls=QddBipedGetupArmsOnPolicyRunner,
+    )
+if _qdd_v2.HAS_GETUP:
+    register_mjlab_task(
+        task_id=_QDD_GETUP_SUPINE_ARMS_TASK_ID,
+        env_cfg=make_qdd_biped_getup_supine_arms_env_cfg(),
+        play_env_cfg=make_qdd_biped_getup_supine_arms_env_cfg(play=True),
+        rl_cfg=replace(
+            QddBipedGetupRlCfg,
+            actor=replace(
+                QddBipedGetupRlCfg.actor,
+                distribution_cfg={
+                    **QddBipedGetupRlCfg.actor.distribution_cfg,
+                    "init_std": _QDD_GETUP_SUPINE_INIT_STD,
+                },
+            ),
+            experiment_name="qdd_biped_getup_supine_arms" + _ARMS_SUFFIX,
+            run_name="qdd_biped_getup_supine_arms",
         ),
-        experiment_name="qdd_biped_getup_supine_arms" + _ARMS_SUFFIX,
-        run_name="qdd_biped_getup_supine_arms",
-    ),
-    runner_cls=QddBipedGetupSupineArmsOnPolicyRunner,
-)
-register_mjlab_task(
-    task_id=_QDD_GETUP_CHAIN_ARMS_TASK_ID,
-    env_cfg=make_qdd_biped_getup_chain_arms_env_cfg(),
-    play_env_cfg=make_qdd_biped_getup_chain_arms_env_cfg(play=True),
-    rl_cfg=replace(
-        QddBipedGetupRlCfg,
-        actor=replace(
-            QddBipedGetupRlCfg.actor,
-            distribution_cfg={
-                **QddBipedGetupRlCfg.actor.distribution_cfg,
-                "init_std": _QDD_GETUP_SUPINE_INIT_STD,
-            },
+        runner_cls=QddBipedGetupSupineArmsOnPolicyRunner,
+    )
+if _qdd_v2.HAS_GETUP:
+    register_mjlab_task(
+        task_id=_QDD_GETUP_CHAIN_ARMS_TASK_ID,
+        env_cfg=make_qdd_biped_getup_chain_arms_env_cfg(),
+        play_env_cfg=make_qdd_biped_getup_chain_arms_env_cfg(play=True),
+        rl_cfg=replace(
+            QddBipedGetupRlCfg,
+            actor=replace(
+                QddBipedGetupRlCfg.actor,
+                distribution_cfg={
+                    **QddBipedGetupRlCfg.actor.distribution_cfg,
+                    "init_std": _QDD_GETUP_SUPINE_INIT_STD,
+                },
+            ),
+            experiment_name="qdd_biped_getup_chain_arms" + _ARMS_SUFFIX,
+            run_name="qdd_biped_getup_chain_arms",
         ),
-        experiment_name="qdd_biped_getup_chain_arms" + _ARMS_SUFFIX,
-        run_name="qdd_biped_getup_chain_arms",
-    ),
-    runner_cls=QddBipedGetupChainArmsOnPolicyRunner,
-)
+        runner_cls=QddBipedGetupChainArmsOnPolicyRunner,
+    )
 
 # The get-up and the jump again with the assembled robot (tasks/qdd_biped_real_skills.py).
 from .qdd_biped_real_skills import (
@@ -807,28 +816,46 @@ class QddJumpRealOnPolicyRunner(QddSkillArmsOnPolicyRunner):
         )
 
 
-register_mjlab_task(
-    task_id=_QDD_GETUP_REAL_TASK_ID,
-    env_cfg=make_qdd_biped_getup_real_env_cfg(),
-    play_env_cfg=make_qdd_biped_getup_real_env_cfg(play=True),
-    rl_cfg=replace(
-        QddBipedGetupRlCfg,
-        actor=replace(
-            QddBipedGetupRlCfg.actor,
-            distribution_cfg={
-                **QddBipedGetupRlCfg.actor.distribution_cfg,
-                "init_std": _QDD_GETUP_SUPINE_INIT_STD,
-            },
+if _qdd_v2.HAS_GETUP:
+    register_mjlab_task(
+        task_id=_QDD_GETUP_REAL_TASK_ID,
+        env_cfg=make_qdd_biped_getup_real_env_cfg(),
+        play_env_cfg=make_qdd_biped_getup_real_env_cfg(play=True),
+        rl_cfg=replace(
+            QddBipedGetupRlCfg,
+            actor=replace(
+                QddBipedGetupRlCfg.actor,
+                distribution_cfg={
+                    **QddBipedGetupRlCfg.actor.distribution_cfg,
+                    "init_std": _QDD_GETUP_SUPINE_INIT_STD,
+                },
+            ),
+            experiment_name=_QDD_GETUP_REAL_EXPERIMENT,
+            run_name=_QDD_GETUP_REAL_EXPERIMENT,
         ),
-        experiment_name=_QDD_GETUP_REAL_EXPERIMENT,
-        run_name=_QDD_GETUP_REAL_EXPERIMENT,
-    ),
-    runner_cls=QddBipedGetupRealOnPolicyRunner,
-)
-register_mjlab_task(
-    task_id=_QDD_JUMP_REAL_TASK_ID,
-    env_cfg=make_qdd_biped_jump_real_env_cfg(),
-    play_env_cfg=make_qdd_biped_jump_real_env_cfg(play=True),
-    rl_cfg=_arms_rl(QddJumpRlCfg, experiment_name=_QDD_JUMP_REAL_EXPERIMENT, run_name=_QDD_JUMP_REAL_EXPERIMENT),
-    runner_cls=QddJumpRealOnPolicyRunner,
-)
+        runner_cls=QddBipedGetupRealOnPolicyRunner,
+    )
+if _qdd_v2.HAS_JUMP:
+    register_mjlab_task(
+        task_id=_QDD_JUMP_REAL_TASK_ID,
+        env_cfg=make_qdd_biped_jump_real_env_cfg(),
+        play_env_cfg=make_qdd_biped_jump_real_env_cfg(play=True),
+        rl_cfg=_arms_rl(QddJumpRlCfg, experiment_name=_QDD_JUMP_REAL_EXPERIMENT, run_name=_QDD_JUMP_REAL_EXPERIMENT),
+        runner_cls=QddJumpRealOnPolicyRunner,
+    )
+
+# mochi v2.0 (robot/qdd_v2.py): the same tasks on the v2.0 body under their own ids. They exist only while the
+# switch is on, which an id ending in "-MochiV2" on the command line does.
+if _qdd_v2.V2:
+    from mjlab.tasks import registry as _registry
+
+    for _id in (
+        _QDD_FLAT_REAL_TASK_ID,
+        _QDD_ROUGH_REAL_TASK_ID,
+        _QDD_FLAT_REAL_IMU_TASK_ID,
+        _QDD_ROUGH_REAL_IMU_TASK_ID,
+        _QDD_GETUP_REAL_TASK_ID,
+        _QDD_JUMP_REAL_TASK_ID,
+    ):
+        if _id in _registry._REGISTRY:  # the jump and the get-up need their v2.0 reference motions first
+            _registry._REGISTRY[_id + _qdd_v2.TASK_SUFFIX] = _registry._REGISTRY[_id]

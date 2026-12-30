@@ -71,6 +71,7 @@ from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.rl import RslRlModelCfg
 
 from mjlab_microduck.robot import qdd_biped_constants as _rc
+from mjlab_microduck.robot import qdd_v2
 from mjlab_microduck.robot.qdd_biped_constants import FOOT_SITES
 from mjlab_microduck.tasks import mdp as microduck_mdp
 from mjlab_microduck.tasks import qdd_skill
@@ -105,6 +106,8 @@ JUMP_TASK_ID = "Mjlab-Skill-Hop-QddBiped"
 JUMP_SPEC = "hop"  # skills/hop.json (yatai cannot pass $QDD_SKILL_SPEC: own task id)
 if _rc.ANKLE_6010:  # option D: the hop rebuilt on the D model, knee within its shallower limit
     JUMP_SPEC = "hop_ankle6010"
+if qdd_v2.V2:
+    JUMP_SPEC = qdd_v2.JUMP_SPEC
 JUMP_PHYSICS_DT = 0.0025  # s (explicit PD of the ankle is not stable at 5 ms)
 JUMP_ACTUATOR_MAX_LAG_S = 0.01  # command latency 0-10 ms (as walking)
 # The lag is drawn once per episode (per actuator group), not every physics substep: the
@@ -128,6 +131,8 @@ FOOT_SOLREF_TIMECONST_RANGE = (0.006, 0.03)  # s: hard floor / thin rubber .. so
 FOOT_SOLREF_DAMPRATIO_RANGE = (0.7, 1.2)
 MOTOR_V_BUS_RANGE = (19.5, 24.0)  # V: low battery under load .. full pack
 MOTOR_STRENGTH_RANGE = (0.9, 1.1)  # torque constant / driver current calibration
+if qdd_v2.V2:
+    MOTOR_V_BUS_RANGE, MOTOR_STRENGTH_RANGE = qdd_v2.V_RANGE, qdd_v2.STRENGTH_RANGE
 PUSH_RANGE = (-0.15, 0.15)  # m/s (walking: 0.3; a planted-feet skill should not need a step)
 SETTLE_EXTRA_S = 1.0  # episode_length_s = total + this (skill_done ends it at total)
 # --- Feed-forward (reference table) skills --------------------------------------------

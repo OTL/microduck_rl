@@ -34,6 +34,8 @@ import torch
 from mjlab.actuator.actuator import ActuatorCmd
 from mjlab.actuator.pd_actuator import IdealPdActuator, IdealPdActuatorCfg
 
+from mjlab_microduck.robot import qdd_v2
+
 if TYPE_CHECKING:
     from mjlab.entity import Entity
 
@@ -48,7 +50,7 @@ GEAR_6010 = 8
 STALL_3510 = 6.28  # Nm
 W0_3510_AT_24V = 42.4  # rad/s no-load at 24 V
 
-V_BUS_NOMINAL = 22.0
+V_BUS_NOMINAL = qdd_v2.V_NOMINAL if qdd_v2.V2 else 22.0
 
 
 def gim6010_motoring_limit(w: torch.Tensor, v_bus: torch.Tensor) -> torch.Tensor:
@@ -71,11 +73,34 @@ def gim3510_motoring_limit(w: torch.Tensor, v_bus: torch.Tensor) -> torch.Tensor
     return torch.clamp(STALL_3510 * (1.0 - torch.abs(w) / w0), min=0.0)
 
 
+_CURVES: dict = {}
+
+
+def curve_motoring_limit(motor: str, w: torch.Tensor, v_bus: torch.Tensor) -> torch.Tensor:
+    """RobStride motors (robot/qdd_v2.py MOTORS): the maker's torque-speed curve at 48 V, moved along the
+    speed axis by the no-load speed lost at v_bus. "rs00@1.47": w and the result are at the joint, behind a
+    1.47 : 1 linkage."""
+    name, _, g = motor.partition("@")
+    gear = float(g) if g else 1.0
+    key = (name, w.device)
+    if key not in _CURVES:
+        c = qdd_v2.MOTORS[name]
+        _CURVES[key] = tuple(torch.tensor(c[k], dtype=torch.float32, device=w.device) for k in ("rpm", "nm"))
+    x, y = _CURVES[key]
+    rpm = torch.abs(w) * gear * (30.0 / math.pi) + x[-1] * (1.0 - v_bus / 48.0)
+    rpm = torch.clamp(rpm, min=x[0], max=x[-1])
+    k = torch.clamp(torch.searchsorted(x, rpm.contiguous()), 1, len(x) - 1)
+    f = (rpm - x[k - 1]) / (x[k] - x[k - 1])
+    return gear * (y[k - 1] + f * (y[k] - y[k - 1]))
+
+
 def motoring_limit(motor: str, w: torch.Tensor, v_bus: torch.Tensor) -> torch.Tensor:
     if motor == "6010":
         return gim6010_motoring_limit(w, v_bus)
     if motor == "3510":
         return gim3510_motoring_limit(w, v_bus)
+    if motor.partition("@")[0] in qdd_v2.MOTORS:
+        return curve_motoring_limit(motor, w, v_bus)
     raise ValueError(f"unknown motor {motor!r}")
 
 
@@ -83,7 +108,7 @@ def motoring_limit(motor: str, w: torch.Tensor, v_bus: torch.Tensor) -> torch.Te
 class QddMotorActuatorCfg(IdealPdActuatorCfg):
     """Explicit PD + torque-speed envelope. ``effort_limit`` = driver clamp t_lim."""
 
-    motor: str = "6010"  # "6010" (GIM6010-8) or "3510" (GIM3510-8)
+    motor: str = "6010"  # "6010" (GIM6010-8), "3510" (GIM3510-8) or a curve of robot/qdd_v2.py
     v_bus: float = V_BUS_NOMINAL
 
     def build(self, entity: Entity, target_ids: list[int], target_names: list[str]) -> "QddMotorActuator":
@@ -144,6 +169,15 @@ class QddMotorActuator(IdealPdActuator[QddMotorActuatorCfg]):
             self.strength[env_ids] = strength.reshape(-1, 1)
 
 
+def qdd_v2_copper(entity: Entity, device) -> torch.Tensor:
+    """[J] winding heat per joint torque squared, in the entity's joint order"""
+    c = entity.__dict__.get("_qdd_v2_copper")
+    if c is None:
+        c = torch.tensor([qdd_v2.copper_per_nm2(n) for n in entity.joint_names], device=device)
+        entity.__dict__["_qdd_v2_copper"] = c
+    return c
+
+
 def _bus_power_terms(entity: Entity, tau: torch.Tensor, w: torch.Tensor, small: torch.Tensor):
     """(A, Bq, P_small, V) per env for the bus current model of tasks/mdp.qdd_bus_current:
     GIM6010-8 power = tau w + 1.5 R (tau / Kt)^2 (A = sum tau w, Bq = sum of the copper
@@ -153,6 +187,13 @@ def _bus_power_terms(entity: Entity, tau: torch.Tensor, w: torch.Tensor, small: 
     kt = KT_6010 * act.strength if act is not None else KT_6010
     big = ~small
     pw = tau * w
+    if qdd_v2.V2:  # every motor: tau w + copper tau^2, a weaker motor needs more current for the same torque
+        heat = qdd_v2_copper(entity, tau.device) * torch.square(tau / (act.strength if act is not None else 1.0))
+        zero = torch.zeros_like(pw)
+        return (
+            torch.where(big, pw, zero).sum(1), torch.where(big, heat, zero).sum(1),
+            torch.where(small, pw + heat, zero).sum(1), v,
+        )
     a = torch.where(big, pw, 0.0).sum(1)
     bq = torch.where(big, 1.5 * R_PH_6010 * torch.square(tau / kt), 0.0).sum(1)
     psm = torch.where(small, torch.where(pw > 0, pw / 0.7, pw * 0.7), 0.0).sum(1)
@@ -182,7 +223,8 @@ def install_bus_current_limiter(entity: Entity, limit_a: float) -> None:
         w = data.joint_vel
         dev = w.device
         if not st:
-            st["small"] = torch.tensor([n.endswith(("ankle_pitch", "shoulder_pitch", "elbow")) for n in names], device=dev)
+            small = ("shoulder_pitch", "elbow") if qdd_v2.V2 else ("ankle_pitch", "shoulder_pitch", "elbow")
+            st["small"] = torch.tensor([n.endswith(small) for n in names], device=dev)
             st["idx"] = [(a.ctrl_ids, a.target_ids, data.indexing.ctrl_ids[a.ctrl_ids]) for a in acts]
         tau = torch.zeros_like(w)
         for _, jids, gids in st["idx"]:

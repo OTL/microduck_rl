@@ -21,9 +21,12 @@ from mjlab.envs import ManagerBasedRlEnv
 from mjlab.tasks.registry import load_env_cfg
 
 import mjlab_microduck.tasks  # noqa: F401
+from mjlab_microduck.robot import qdd_v2
 from mjlab_microduck.tasks.mdp import qdd_encoder_joint_pos
 
 FREQS = (3.125, 7.8125, 12.5, 18.75)  # Hz: whole periods in the 0.64 s gait clock of the robo half
+if qdd_v2.V2:  # v2.0: a 0.82 s clock
+    FREQS = tuple(round(k / 0.82, 4) for k in (3, 7, 10, 15))
 JOINTS = ("hip_pitch", "knee", "ankle_pitch")
 AMPLITUDE = 0.05  # rad
 POLICY_DT = 0.02  # the robo half ramps between 50 Hz points

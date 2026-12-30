@@ -7711,6 +7711,10 @@ _QDD_KNEE_JOINTS = ("l_knee", "r_knee")
 
 def qdd_knee_max(hip_pitch: torch.Tensor) -> torch.Tensor:
     """Vectorised robot/model.py knee_max: hip pitch [rad] -> knee upper limit [rad]."""
+    from mjlab_microduck.robot import qdd_v2
+
+    if qdd_v2.V2:  # mochi v2.0: nothing is behind the hip
+        return torch.full_like(hip_pitch, math.radians(qdd_v2.KNEE_MAX_DEG))
     hp_deg = torch.rad2deg(hip_pitch)
     k = torch.full_like(hp_deg, QDD_KNEE_MAX_FLOOR_DEG)
     for thr, kmax in QDD_KNEE_MAX_STEPS_DEG:
@@ -9708,8 +9712,16 @@ def qdd_bus_current(env: ManagerBasedRlEnv, asset: Entity, v_bus: float = 22.0) 
     the fallback."""
     from mjlab_microduck.actuator.qdd_motor import KT_6010, R_PH_6010, QddMotorActuator
 
+    from mjlab_microduck.robot import qdd_v2
     from mjlab_microduck.robot.qdd_biped_constants import ANKLE_6010
 
+    if qdd_v2.V2:
+        from mjlab_microduck.actuator.qdd_motor import _bus_power_terms
+
+        tau = asset.data.qfrc_actuator
+        none = torch.zeros(tau.shape[1], dtype=torch.bool, device=tau.device)
+        a, bq, _, v = _bus_power_terms(asset, tau, asset.data.joint_vel, none)
+        return torch.nan_to_num((a + bq) / v)
     small = ("shoulder_pitch", "elbow") if ANKLE_6010 else ("ankle_pitch", "shoulder_pitch", "elbow")
     cache = env.__dict__.setdefault("_qdd_ankle_mask", {})
     if id(asset) not in cache:
