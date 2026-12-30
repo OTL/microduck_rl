@@ -129,6 +129,23 @@ if qdd_v2.V2:
     ANKLE_STAGES_IT = tuple((it, w / 13.0) for it, w in ANKLE_STAGES_IT)
     BUS_STAGES_IT = tuple((it, 2.0 * w) for it, w in BUS_STAGES_IT)
     PLAY_SPEED = 1.29
+    AXIS_SHARES |= dict(axis_forward=(0.13, 0.65), axis_backward=(0.13, 0.4), axis_lateral=(0.1, 0.26))
+# --- Running (v2.0 only, resumed from its flat walking): the same policy inputs, a faster gait clock whose
+# swing is longer than its stance, so both feet are up twice a stride (2 x 56 ms) ---
+RUN_REAL_IMU_TASK_ID = "Mjlab-Velocity-Run-QddBipedArmsRealImu"
+RUN_ITERATIONS = 1_500
+RUN_PERIOD_S = 0.56  # 28 policy steps
+RUN_SWING_FRACTION = 0.6
+RUN_STAGES_IT = ((0, (0.3, 0.8)), (300, (0.4, 1.1)), (700, (0.5, 1.4)))  # (iteration, forward speeds m/s)
+RUN_SWING_HEIGHT, RUN_MIN_CLEARANCE = 0.09, 0.05  # m
+RUN_PLAY_SCHEDULE = (
+    (0.0, 0.0, 0.0, 0.0),
+    (1.0, 0.6, 0.0, 0.0),
+    (4.0, 1.0, 0.0, 0.0),
+    (9.0, 1.3, 0.0, 0.0),
+    (14.0, 1.0, 0.0, 0.3),
+    (17.0, 0.0, 0.0, 0.0),
+)
 FLAT_SCAN_NOISE_M = 0.05  # see mdp.height_scan_blurred
 MIN_FOLLOW_TO_CLIMB = 0.6
 
@@ -296,7 +313,45 @@ def _rewards(cfg: ManagerBasedRlEnvCfg, kind: str) -> None:
     r["gait_swing_height"].weight = SWING_HEIGHT_WEIGHT[kind]
 
 
+def _run(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
+    """Flat walking -> running (see RUN_* above)."""
+    gait, twist = cfg.commands["gait"], cfg.commands["twist"]
+    gait.period_s, gait.swing_fraction = RUN_PERIOD_S, RUN_SWING_FRACTION
+    top = RUN_STAGES_IT[-1][1]
+    if play:
+        twist.schedule = RUN_PLAY_SCHEDULE
+        twist.ranges.lin_vel_x = top
+    else:
+        twist.rel_axis_forward, twist.rel_axis_backward, twist.rel_axis_lateral, twist.rel_axis_turn = 0.7, 0, 0, 0
+        twist.axis_forward = twist.ranges.lin_vel_x = RUN_STAGES_IT[0][1]
+        cfg.curriculum["standing_envs"].params["standing_stages"] = [{"step": 0, "rel_standing_envs": 0.1}]
+        cfg.curriculum["run_speed"] = CurriculumTermCfg(
+            func=microduck_mdp.qdd_run_speed_stages, params={"stages": RUN_STAGES_IT, "every": NUM_STEPS_PER_ENV}
+        )
+    twist.ranges.lin_vel_y = (-0.1, 0.1)
+    twist.ranges.ang_vel_z = (-0.4, 0.4)
+    r = cfg.rewards
+    r["track_linear_velocity"].params["std"] = 0.45
+    r["track_linear_velocity_fine"].params["std"] = 0.2
+    r["follow_lin"].weight = 2.0 * FOLLOW_LIN_WEIGHT
+    r["gait_contact"].weight = 3.0  # the flight is what makes it a run
+    r["gait_swing_height"].params["swing_height"] = RUN_SWING_HEIGHT
+    r["swing_clearance"].params["min_height"] = RUN_MIN_CLEARANCE
+    r["foot_swing_height"].params["target_height"] = RUN_SWING_HEIGHT
+    # a run lands harder, swings the legs wider and faster than a walk
+    for key, k in (("touchdown_velocity", 0.3), ("soft_landing", 0.3), ("angular_momentum", 0.3), ("body_ang_vel", 0.5)):
+        r[key].weight *= k
+    for key in ("std_walking", "std_running"):
+        std = r["pose"].params[key]
+        r["pose"].params[key] = {**std, r".*hip_pitch.*": 0.7, r".*knee.*": 0.7, r".*ankle.*": 0.5}
+    r["arm_swing"].params["v_full"] = 1.0
+
+
 def _make(kind: str, play: bool, imu: bool = False) -> ManagerBasedRlEnvCfg:
+    if kind == "run":
+        cfg = _make("flat", play, imu)
+        _run(cfg, play)
+        return cfg
     from mjlab_microduck.tasks import qdd_biped_rough_env_cfg as rough
     from mjlab_microduck.tasks.qdd_biped_velocity_env_cfg import make_qdd_biped_velocity_env_cfg
 
@@ -366,6 +421,10 @@ def make_qdd_biped_rough_real_imu_env_cfg(play: bool = False) -> ManagerBasedRlE
     return _make("rough", play, imu=True)
 
 
+def make_qdd_biped_run_real_imu_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    return _make("run", play, imu=True)
+
+
 def build_real_policy_io(task: str) -> dict:
     """The arms walking contract with the gains and joint ranges trained here."""
     return set_real_actuators(A.build_walking_arms_policy_io(task))
@@ -375,6 +434,11 @@ def set_real_actuators(io: dict) -> dict:
     """Write the gains and joint ranges of the assembled robot into a policy_io (returned)."""
     acts = io["actuators"]
     if qdd_v2.V2:
+        if io.get("task", "").startswith(RUN_REAL_IMU_TASK_ID):
+            io["gait_clock"].update(period_s=RUN_PERIOD_S, swing_fraction=RUN_SWING_FRACTION)
+            io["commands"].update(
+                lin_vel_x_range=[0.0, RUN_STAGES_IT[-1][1][1]], lin_vel_y_range=[-0.1, 0.1], ang_vel_z_range=[-0.4, 0.4]
+            )
         return io
     kd = {n: LEG_KD for n in rc.QDD_JOINT_NAMES}
     kd.update({n: ANKLE_KD for n in rc.QDD_JOINT_NAMES if n.endswith("ankle_pitch")})

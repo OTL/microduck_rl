@@ -10628,6 +10628,25 @@ class DirectionalVelocityCommandCfg(VelocityCommandCommandOnlyCfg):
         return DirectionalVelocityCommand(self, env)
 
 
+def qdd_run_speed_stages(
+    env: ManagerBasedRlEnv, env_ids: torch.Tensor, stages: tuple, every: int, command_name: str = "twist"
+) -> torch.Tensor:
+    """CURRICULUM: forward speeds (lo, hi) by iterations since this training began (a resumed
+    checkpoint restores common_step_counter, which would jump to the last stage)."""
+    del env_ids
+    if not hasattr(env, "_qdd_run_start"):
+        env._qdd_run_start = env.common_step_counter
+    it = (env.common_step_counter - env._qdd_run_start) / every
+    if it > 1.0 and env.common_step_counter - getattr(env, "_qdd_run_last", 0) > 10 * every:
+        env._qdd_run_start, it = env.common_step_counter, 0.0  # the counter was just restored
+    env._qdd_run_last = env.common_step_counter
+    cfg = env.command_manager.get_term(command_name).cfg
+    for at, rng in stages:
+        if it >= at:
+            cfg.axis_forward = cfg.ranges.lin_vel_x = rng
+    return torch.tensor(cfg.ranges.lin_vel_x[1])
+
+
 class qdd_command_follow:
     """REWARD in [0, 1]: share of the commanded velocity that the torso follows, v.c / |c|^2
     clipped, v = heading-frame velocity averaged over about one stride (EMA ``tau_s``).

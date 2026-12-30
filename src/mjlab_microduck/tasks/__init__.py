@@ -717,6 +717,21 @@ register_mjlab_task(
     ),
     runner_cls=QddRoughRealImuOnPolicyRunner,
 )
+if _qdd_v2.V2:
+    from .qdd_biped_real import RUN_ITERATIONS, RUN_REAL_IMU_TASK_ID, make_qdd_biped_run_real_imu_env_cfg
+
+    class QddRunRealImuOnPolicyRunner(QddFlatRealOnPolicyRunner):
+        _task = RUN_REAL_IMU_TASK_ID
+
+    register_mjlab_task(  # resumes the flat run: same experiment name
+        task_id=RUN_REAL_IMU_TASK_ID,
+        env_cfg=make_qdd_biped_run_real_imu_env_cfg(),
+        play_env_cfg=make_qdd_biped_run_real_imu_env_cfg(play=True),
+        rl_cfg=_arms_rl(
+            QddBipedRlCfg, experiment_name=_QDD_REAL_IMU_EXPERIMENT, run_name="run", max_iterations=RUN_ITERATIONS
+        ),
+        runner_cls=QddRunRealImuOnPolicyRunner,
+    )
 if _qdd_v2.HAS_JUMP:
     register_mjlab_task(
         task_id=_QDD_JUMP_ARMS_TASK_ID,
@@ -854,6 +869,7 @@ if _qdd_v2.V2:
         _QDD_ROUGH_REAL_TASK_ID,
         _QDD_FLAT_REAL_IMU_TASK_ID,
         _QDD_ROUGH_REAL_IMU_TASK_ID,
+        RUN_REAL_IMU_TASK_ID,
         _QDD_GETUP_REAL_TASK_ID,
         _QDD_JUMP_REAL_TASK_ID,
     ):
