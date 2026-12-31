@@ -1,0 +1,41 @@
+4 parts of 24 robots, start mix of the training with path starts up to 100 s, one episode each
+stood path start 0.0-0.5 s before the end: 2 / 2
+stood path start 0.5-1.0 s before the end: 5 / 5
+stood path start 1.0-1.5 s before the end: 1 / 1
+stood path start 2.0-2.5 s before the end: 3 / 3
+stood path start 2.5-3.0 s before the end: 1 / 1
+stood path start 3.0-3.5 s before the end: 1 / 1
+stood path start 3.5-4.0 s before the end: 1 / 1
+stood path start 4.0-4.5 s before the end: 3 / 3
+stood path start 4.5-5.0 s before the end: 1 / 1
+stood path start 5.0-5.5 s before the end: 12 / 12
+stood stood: 85 / 96
+stood standing: 8 / 8
+stood push: 19 / 20
+stood stride: 13 / 16
+stood drop: 7 / 13
+stood crouch: 8 / 9
+stood path: 30 / 30
+stood fall_prone: 23 / 31
+stood fall_supine: 16 / 18
+Episode_Reward/dof_pos_limits: -0.1712
+Episode_Reward/action_rate_l2: -0.0003
+Episode_Reward/joint_torques: -0.0017
+Episode_Reward/self_collisions: -0.0571
+Episode_Reward/knee_limit: -0.0275
+Episode_Reward/getup_progress: 0.0328
+Episode_Reward/standing: 1.7732
+Episode_Reward/stand_still: 0.5585
+Episode_Reward/stand_pose: 0.7436
+Episode_Reward/torso_ang_vel: -0.0149
+Episode_Reward/body_impact: -0.0013
+Episode_Reward/residual: -0.0066
+Episode_Reward/bus_current: -0.0004
+Episode_Reward/arm_moment: -0.0320
+Episode_Reward/arms_past_limit: -0.0066
+Episode_Metrics/mean_action_acc: 0.0246
+Episode_Termination/time_out: 24.0000
+Episode_Termination/nan_state: 0.0000
+Episode_Termination/knee_limit: 0.0000
+Episode_Termination/bus_overcurrent: 0.0000
+Episode_Termination/arm_limit_fault: 0.0000

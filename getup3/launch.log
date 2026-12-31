@@ -529,3 +529,26 @@ yatai job b50bcbd65e3b452ca519b086991a6040: {"task": "Mjlab-Getup-Chain-QddBiped
    8027.8s  IN_PROGRESS  {'iteration': 1510, 'total': 2000, 'reward': 32.9, 'length': 600}  約228.8円
    8042.8s  IN_PROGRESS  {'iteration': 1514, 'total': 2000, 'reward': 33.27, 'length': 600}  約229.2円
    8057.8s  IN_PROGRESS  {'iteration': 1516, 'total': 2000, 'reward': 32.25, 'length': 600}  約229.6円
+   8072.8s  IN_PROGRESS  {'iteration': 1518, 'total': 2000, 'reward': 31.46, 'length': 600}  約230.0円
+   8087.8s  IN_PROGRESS  {'iteration': 1522, 'total': 2000, 'reward': 31.84, 'length': 600}  約230.5円
+   8102.8s  IN_PROGRESS  {'iteration': 1524, 'total': 2000, 'reward': 31.57, 'length': 600}  約230.9円
+   8117.8s  IN_PROGRESS  {'iteration': 1528, 'total': 2000, 'reward': 29.11, 'length': 600}  約231.3円
+   8132.8s  IN_PROGRESS  {'iteration': 1530, 'total': 2000, 'reward': 32.3, 'length': 600}  約231.8円
+   8147.8s  IN_PROGRESS  {'iteration': 1534, 'total': 2000, 'reward': 34.07, 'length': 600}  約232.2円
+   8162.8s  IN_PROGRESS  {'iteration': 1536, 'total': 2000, 'reward': 31.12, 'length': 600}  約232.6円
+   8177.8s  IN_PROGRESS  {'iteration': 1540, 'total': 2000, 'reward': 28.17, 'length': 600}  約233.0円
+   8192.8s  IN_PROGRESS  {'iteration': 1542, 'total': 2000, 'reward': 30.99, 'length': 600}  約233.5円
+   8207.8s  IN_PROGRESS  {'iteration': 1544, 'total': 2000, 'reward': 32.62, 'length': 600}  約233.9円
+   8222.8s  IN_PROGRESS  {'iteration': 1546, 'total': 2000, 'reward': 32.05, 'length': 600}  約234.3円
+   8237.8s  IN_PROGRESS  {'iteration': 1548, 'total': 2000, 'reward': 32.37, 'length': 600}  約234.7円
+   8252.8s  IN_PROGRESS  {'iteration': 1552, 'total': 2000, 'reward': 29.37, 'length': 600}  約235.2円
+   8267.8s  IN_PROGRESS  {'iteration': 1554, 'total': 2000, 'reward': 35.42, 'length': 600}  約235.6円
+   8282.8s  IN_PROGRESS  {'iteration': 1558, 'total': 2000, 'reward': 30.61, 'length': 600}  約236.0円
+   8297.8s  IN_PROGRESS  {'iteration': 1560, 'total': 2000, 'reward': 32.83, 'length': 600}  約236.5円
+   8312.8s  IN_PROGRESS  {'iteration': 1564, 'total': 2000, 'reward': 30.29, 'length': 600}  約236.9円
+   8327.8s  IN_PROGRESS  {'iteration': 1566, 'total': 2000, 'reward': 37.64, 'length': 600}  約237.3円
+   8342.8s  IN_PROGRESS  {'iteration': 1570, 'total': 2000, 'reward': 29.7, 'length': 600}  約237.7円
+   8357.8s  IN_PROGRESS  {'iteration': 1572, 'total': 2000, 'reward': 28.79, 'length': 600}  約238.2円
+   8372.8s  IN_PROGRESS  {'iteration': 1574, 'total': 2000, 'reward': 29.1, 'length': 600}  約238.6円
+   8387.8s  IN_PROGRESS  {'iteration': 1578, 'total': 2000, 'reward': 31.32, 'length': 600}  約239.0円
+   8402.8s  IN_PROGRESS  {'iteration': 1580, 'total': 2000, 'reward': 31.5, 'length': 600}  約239.4円
