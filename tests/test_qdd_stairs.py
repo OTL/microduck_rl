@@ -1,0 +1,84 @@
+"""The stairs task of mochi v2.0 with a floor map (tasks/qdd_biped_stairs.py, tasks/qdd_floor_map.py)."""
+
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+import torch
+
+import mjlab_microduck.tasks  # noqa: F401
+from mjlab_microduck.tasks import qdd_floor_map as fm
+
+CODE = """
+import json, torch, mjlab_microduck.tasks
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.tasks.registry import load_env_cfg
+from mjlab_microduck.tasks import qdd_biped_stairs as S
+from mjlab_microduck.tasks.symmetry import qdd_biped_floor_map_symmetry
+torch.manual_seed(0)
+cfg = load_env_cfg(S.TASK_ID + "-MochiV2")
+cfg.scene.num_envs = 16
+cfg.scene.terrain.max_init_terrain_level = 5
+cfg.observations["actor"].terms["floor_map"].params.update(dict.fromkeys(S.MAP_NOISE, 0.0))
+env = ManagerBasedRlEnv(cfg, device="cpu")
+obs, _ = env.reset()
+names = list(cfg.scene.terrain.terrain_generator.sub_terrains)
+m = obs["actor"][:, 53:].view(16, S.fm.NY, S.fm.NX)
+kind = [names[i] for i in env.scene.terrain.terrain_types]
+out = {"dim": obs["actor"].shape[1], "io": S.build_stairs_policy_io()["observation"], "worst": {}}
+out["flat"] = max(float(m[i].abs().max()) for i in range(16) if kind[i] == "flat")
+hi = [i for i in range(16) if kind[i].startswith("up") and env.scene.terrain.terrain_levels[i] >= 2]
+lo = [i for i in range(16) if kind[i].startswith("down") and env.scene.terrain.terrain_levels[i] >= 2]
+out["up"], out["down"] = [float(m[i].max()) for i in hi], [float(m[i].min()) for i in lo]
+from tensordict import TensorDict
+td = TensorDict({k: v for k, v in obs.items()}, batch_size=[16])
+twice, _ = qdd_biped_floor_map_symmetry(env, qdd_biped_floor_map_symmetry(env, td, None)[0][16:], None)
+out["mirror"] = max(float((twice[k][16:] - td[k]).abs().max()) for k in ("actor", "critic"))
+for _ in range(5):
+    _, _, _, _, _ = env.step(torch.zeros(16, env.action_manager.total_action_dim))
+    for n, v in zip(env.reward_manager.active_terms, env.reward_manager._step_reward.unbind(1)):
+        w = env.reward_manager.get_term_cfg(n).weight
+        bad = float((v if w < 0 else -v).max())
+        out["worst"][n] = max(out["worst"].get(n, -1e9), bad)
+print("OUT" + json.dumps(out))
+"""
+
+
+def test_widened_policy_is_the_same_policy():
+    torch.manual_seed(0)
+    w = torch.randn(4, 53)
+    v = torch.randn(4, 122)
+
+    def net(w, **more):
+        ones = {f"obs_normalizer.{k}": torch.ones(1, w.shape[1]) for k in ("_mean", "_var", "_std")}
+        return {"mlp.0.weight": w.clone(), **ones, **more}
+
+    ckpt = {
+        "actor_state_dict": net(w, **{"distribution.std_param": torch.tensor([0.1, 0.5])}),
+        "critic_state_dict": net(v),
+        "optimizer_state_dict": {"state": {0: {"exp_avg": w.clone(), "exp_avg_sq": w.clone()}}},
+    }
+    sd = fm.widen_checkpoint(ckpt, 0.3)["actor_state_dict"]
+    assert sd["mlp.0.weight"].shape == (4, 53 + fm.SIZE)
+    assert torch.equal(sd["mlp.0.weight"][:, :53], w) and not sd["mlp.0.weight"][:, 53:].any()
+    assert sd["obs_normalizer._std"].shape == (1, 53 + fm.SIZE) and float(sd["obs_normalizer._std"].min()) > 0
+    assert sd["distribution.std_param"].tolist() == pytest.approx([0.3, 0.5])
+    assert ckpt["critic_state_dict"]["mlp.0.weight"].shape == (4, 122 + fm.SIZE)
+    assert ckpt["optimizer_state_dict"]["state"][0]["exp_avg"].shape == (4, 53 + fm.SIZE)
+
+
+def test_task():
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "QDD_ROBOT": "v2"}
+    r = subprocess.run([sys.executable, "-W", "ignore", "-c", CODE], env=env, capture_output=True, text=True)
+    lines = [x for x in r.stdout.splitlines() if x.startswith("OUT")]
+    assert lines, r.stderr[-3000:]
+    got = json.loads(lines[0][3:])
+    assert got["dim"] == got["io"]["dim"] == 53 + fm.SIZE
+    last = got["io"]["terms"][-1]
+    assert (last["source"], last["start"], last["size"]) == ("floor_map", 53, fm.SIZE)
+    assert got["flat"] < 0.08  # the robot is dropped from a little above the floor
+    assert got["up"] and got["down"] and max(got["up"]) > 0.05 and min(got["down"]) < -0.05
+    assert got["mirror"] < 1e-6
+    assert all(v <= 1e-6 for v in got["worst"].values()), got["worst"]

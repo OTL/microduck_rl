@@ -24,6 +24,7 @@ import mjlab_microduck.tasks  # noqa: F401
 from mjlab_microduck.robot.qdd_v2 import TASK_SUFFIX
 from mjlab_microduck.tasks import qdd_biped_real as R
 from mjlab_microduck.tasks import qdd_biped_real_skills as S
+from mjlab_microduck.tasks import qdd_biped_stairs as T
 
 
 def policy_io(task: str) -> dict:
@@ -32,6 +33,8 @@ def policy_io(task: str) -> dict:
         return S.build_getup_real_policy_io()
     if task == S.JUMP_REAL_TASK_ID:
         return S.build_jump_real_policy_io()
+    if task == T.TASK_ID:
+        return T.build_stairs_policy_io()
     return R.build_real_policy_io(task)
 
 
@@ -57,6 +60,8 @@ def main() -> None:
             t.delay_min_lag = t.delay_max_lag = 0
             if "max_angle_deg" in t.params:
                 t.params["max_angle_deg"] = 0.0
+    if "floor_map" in cfg.observations["actor"].terms:  # the replay has no camera: both sides feed the flat floor
+        cfg.observations["actor"].terms["floor_map"].params["blind_share"] = 1.0
     cfg.scene.num_envs = 1
     if getattr(cfg.commands.get("twist"), "schedule", None):
         cfg.commands["twist"].schedule = ()

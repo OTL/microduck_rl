@@ -311,3 +311,20 @@ def qdd_biped_arms_symmetry(env, obs: TensorDict | None, actions: torch.Tensor |
     if actions is not None:
         aug_actions = torch.cat([actions, actions[:, act_perm] * act_sign], dim=0)
     return aug_obs, aug_actions
+
+
+def qdd_biped_floor_map_symmetry(env, obs: TensorDict | None, actions: torch.Tensor | None):
+    """qdd_biped_arms_symmetry with the floor map (tasks/qdd_floor_map.py) as the last inputs of actor and critic."""
+    from mjlab_microduck.tasks.qdd_floor_map import SIZE, mirror_index
+
+    if obs is None:
+        return qdd_biped_arms_symmetry(env, None, actions)
+    dev = obs["actor"].device
+    if ("map", dev) not in _qdd_arms_cache:
+        _qdd_arms_cache[("map", dev)] = torch.tensor(mirror_index(), dtype=torch.long, device=dev)
+    body = TensorDict({k: obs[k][:, :-SIZE] for k in ("actor", "critic")}, batch_size=obs.batch_size, device=dev)
+    aug, aug_actions = qdd_biped_arms_symmetry(env, body, actions)
+    for k in ("actor", "critic"):
+        grid = obs[k][:, -SIZE:]
+        aug[k] = torch.cat([aug[k], torch.cat([grid, grid[:, _qdd_arms_cache[("map", dev)]]], dim=0)], dim=1)
+    return aug, aug_actions
