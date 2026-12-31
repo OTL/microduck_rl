@@ -65,6 +65,14 @@ JUMP_PUSH_INTERVAL_S = (1.9, 3.5)
 # So the get-up is for a battery at least half full; the controller has to check that before it starts one.
 GETUP_V_RANGE_V2 = (42.0, 49.0)
 GETUP_STRENGTH_V2 = (0.88, 1.05)
+# Runs 1 and 2 (noise 0.3 growing to 0.6 - 0.9, reverse curriculum) got worse than their own reference: replayed alone
+# it stands 6 / 20 falls and 16 / 20 of the starts along it, model_1000 of run 2 stood 0 and 11 with no noise, and
+# 0.15 of noise on the reference alone leaves 0 / 20. The push-off and the flip do not survive the exploration. So:
+# noise that the reference survives (0.05: 5 / 20 falls), hardly any pull to more of it, all starts from the first
+# iteration (the reference stands from them already) and a horizon that reaches from the push-off to standing (4 s).
+GETUP_INIT_STD_V2 = 0.07
+GETUP_ENTROPY_V2 = 2.0e-4
+GETUP_GAMMA_V2 = 0.997
 # The controller's lower limits of the arms: no mechanical stop there (R.ARM_FREE_RANGE), so a
 # hand that is leaned on can push the arm beyond; 0.2 rad further is a joint-limit fault.
 ARM_LOWER = {r".*_shoulder_pitch": R.SHOULDER_FORWARD, r".*_elbow": 0.0}  # rad
@@ -191,6 +199,8 @@ def make_qdd_biped_getup_real_env_cfg(play: bool = False) -> ManagerBasedRlEnvCf
     reset["frontiers"] = {"path": reset["frontiers"]["path"]}
     if "path_frontier" in cfg.curriculum:
         cfg.curriculum["path_frontier"].params["steps"] = {}
+    if rc.V2 and "path" in reset["frontiers"]:
+        reset["frontiers"] = {"path": {**reset["frontiers"]["path"], "start": 100.0}}  # s: past its end = every start
     return cfg
 
 

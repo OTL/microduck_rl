@@ -797,6 +797,9 @@ if _qdd_v2.HAS_GETUP:
 
 # The get-up and the jump again with the assembled robot (tasks/qdd_biped_real_skills.py).
 from .qdd_biped_real_skills import (
+    GETUP_ENTROPY_V2 as _GETUP_ENTROPY_V2,
+    GETUP_GAMMA_V2 as _GETUP_GAMMA_V2,
+    GETUP_INIT_STD_V2 as _GETUP_INIT_STD_V2,
     GETUP_REAL_EXPERIMENT as _QDD_GETUP_REAL_EXPERIMENT,
     GETUP_REAL_TASK_ID as _QDD_GETUP_REAL_TASK_ID,
     JUMP_REAL_EXPERIMENT as _QDD_JUMP_REAL_EXPERIMENT,
@@ -809,6 +812,19 @@ from .qdd_biped_real_skills import (
 
 class QddBipedGetupRealOnPolicyRunner(MicroduckOnPolicyRunner):
     """The chained get-up policy_io with the assembled robot's gains."""
+
+    def __init__(self, env, train_cfg: dict, log_dir=None, device="cpu", **kwargs):
+        super().__init__(env, train_cfg, log_dir, device, **kwargs)
+        if _qdd_v2.V2:  # start as the reference alone, as the jump does (runs 1 and 2 started from random residuals)
+            import torch
+
+            from .qdd_biped_skill_env_cfg import REF_OUTPUT_INIT_GAIN
+
+            last = [m for m in self.alg.actor.modules() if isinstance(m, torch.nn.Linear)][-1]
+            with torch.no_grad():
+                last.weight.mul_(REF_OUTPUT_INIT_GAIN)
+                last.bias.zero_()
+            print(f"[getup real] actor from scratch, output layer x {REF_OUTPUT_INIT_GAIN}")
 
     def save(self, path: str, infos=None):
         super().save(path, infos)
@@ -842,9 +858,12 @@ if _qdd_v2.HAS_GETUP:
                 QddBipedGetupRlCfg.actor,
                 distribution_cfg={
                     **QddBipedGetupRlCfg.actor.distribution_cfg,
-                    "init_std": _QDD_GETUP_SUPINE_INIT_STD,
+                    "init_std": _GETUP_INIT_STD_V2 if _qdd_v2.V2 else _QDD_GETUP_SUPINE_INIT_STD,
                 },
             ),
+            algorithm=replace(QddBipedGetupRlCfg.algorithm, entropy_coef=_GETUP_ENTROPY_V2, gamma=_GETUP_GAMMA_V2)
+            if _qdd_v2.V2
+            else QddBipedGetupRlCfg.algorithm,
             experiment_name=_QDD_GETUP_REAL_EXPERIMENT,
             run_name=_QDD_GETUP_REAL_EXPERIMENT,
         ),
