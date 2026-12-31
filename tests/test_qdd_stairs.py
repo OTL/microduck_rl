@@ -72,6 +72,13 @@ for every in (True, False):
         act._v_prev = data.root_link_lin_vel_w - a * env.physics_dt
         act._filter_gravity()
     out["tilt"].append(float((act._up + data.projected_gravity_b).norm(dim=1).median()))
+# the map with its errors, as in training: nobody, one or all robots draw new ones
+cfg.observations["actor"].terms["floor_map"].params.update(S.MAP_NOISE)
+noisy = S.fm.FloorMapObs(cfg.observations["actor"].terms["floor_map"], env)
+for n in (0, 1, 16):
+    noisy._draw(torch.arange(n))
+seen = torch.stack([noisy(env, **cfg.observations["actor"].terms["floor_map"].params) for _ in range(300)])
+out["noisy"] = [bool(torch.isfinite(seen).all()), float((seen[0] - seen[-1]).abs().max())]
 print("OUT" + json.dumps(out))
 """
 
@@ -121,6 +128,7 @@ def test_task():
     assert (last["source"], last["start"], last["size"]) == ("floor_map", 53, fm.SIZE)
     assert got["flat"] < 0.08  # the robot is dropped from a little above the floor
     assert got["up"] and got["down"] and max(got["up"]) > 0.05 and min(got["down"]) < -0.05
+    assert got["noisy"][0] and got["noisy"][1] > 0.0
     assert got["mirror"] < 1e-6
     assert all(v <= 1e-6 for v in got["worst"].values()), got["worst"]
     # turning away in front of a step and walking along it pays nothing and asks for the way back

@@ -94,6 +94,8 @@ class FloorMapObs:
 
     def _draw(self, ids: torch.Tensor) -> None:
         p, m, dev = self.p, len(ids), self.env.device
+        if m == 0:  # multinomial refuses to draw nothing
+            return
 
         def u(k, w):
             return (2.0 * torch.rand(m, k, device=dev) - 1.0) * w
