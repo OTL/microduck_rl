@@ -68,6 +68,9 @@ STUMBLE_WEIGHT = -1.0
 POSE_STD = {r".*hip_pitch.*": 0.8, r".*knee.*": 0.8, r".*ankle.*": 0.45}
 # the quiet terms stay at a third: learn the steps first, make it quiet again afterwards
 QUIET_SHARE = 0.33
+# 3 in the quiet task. Standing in front of the stairs never falls: with 3 it got 10.1 points a step and walking
+# 12.5 (scripts/reward_breakdown.py)
+FOLLOW_WEIGHT = 4.5
 AXIS = dict(
     rel_axis_forward=0.45,
     rel_axis_backward=0.05,
@@ -200,6 +203,8 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         for name, w in R.QUIET_WEIGHTS.items():
             if name in ("quiet_descent", "touchdown_velocity", "foot_slip", "joint_speed"):
                 w = QUIET_SHARE * w
+            if name == "follow_lin":
+                w = FOLLOW_WEIGHT
             cfg.curriculum["quiet_weights"].params["weights"][name] = (w, w)
         twist = dict(vars(cfg.commands["twist"]))
         twist.update(AXIS, forward_only_types=STAIR_TYPES, forward_only_level=FORWARD_ONLY_LEVEL)
