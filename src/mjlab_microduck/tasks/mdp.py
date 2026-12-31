@@ -7921,6 +7921,15 @@ def qdd_sole_height(
     return asset.data.site_pos_w[:, asset_cfg.site_ids, 2]
 
 
+def qdd_swing_profile(progress: torch.Tensor, soft_peak: float | None) -> torch.Tensor:
+    """Swing height over the swing, 0..1. None: sin(pi p), which comes down at pi x height / swing time
+    (0.6 m/s for 5 cm in 0.256 s) and the policies land at 0.45 m/s with it. ``soft_peak``: sin^2 with the
+    apex at that share of the swing, which leaves and reaches the floor at zero speed."""
+    if soft_peak is None:
+        return torch.sin(math.pi * progress)
+    return torch.square(torch.sin(math.pi * torch.pow(torch.clamp(progress, 0.0, 1.0), math.log(0.5) / math.log(soft_peak))))
+
+
 def gait_foot_height_tracking(
     env: ManagerBasedRlEnv,
     swing_height: float,
@@ -7929,6 +7938,7 @@ def gait_foot_height_tracking(
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
     height_sensor_name: str | None = None,
     height_offset: float = 0.0,
+    soft_peak: float | None = None,
 ) -> torch.Tensor:
     """REWARD in [0, 1]: sole height tracks h_ref = swing_height *
     sin(pi * swing_progress) in swing and 0 in stance. Sole height = foot site z
@@ -7936,7 +7946,7 @@ def gait_foot_height_tracking(
     ``height_sensor_name`` names a TerrainHeightSensor on the foot sites (rough)."""
     h = qdd_sole_height(env, asset_cfg, height_sensor_name, height_offset)  # [B, 2]
     swing, progress, _ = qdd_gait_schedule(env, command_name)
-    h_ref = torch.where(swing, swing_height * torch.sin(math.pi * progress), torch.zeros_like(h))
+    h_ref = torch.where(swing, swing_height * qdd_swing_profile(progress, soft_peak), torch.zeros_like(h))
     err = torch.square(torch.clamp(h, min=0.0) - h_ref)
     sw = swing.float()
     env.extras["log"]["Metrics/swing_foot_height_mean"] = (h * sw).sum() / torch.clamp(sw.sum(), min=1.0)
@@ -7950,6 +7960,7 @@ def gait_swing_clearance_deficit(
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
     height_sensor_name: str | None = None,
     height_offset: float = 0.0,
+    soft_peak: float | None = None,
 ) -> torch.Tensor:
     """COST (>= 0, m): how far each swing foot is BELOW the minimum clearance
     profile min_height * sin(pi * swing_progress), summed over feet. One-sided
@@ -7959,7 +7970,7 @@ def gait_swing_clearance_deficit(
     gait_foot_height_tracking (terrain clearance with ``height_sensor_name``)."""
     h = qdd_sole_height(env, asset_cfg, height_sensor_name, height_offset)  # [B, 2]
     swing, progress, _ = qdd_gait_schedule(env, command_name)
-    h_min = min_height * torch.sin(math.pi * progress)
+    h_min = min_height * qdd_swing_profile(progress, soft_peak)
     deficit = torch.clamp(h_min - h, min=0.0) * swing.float()
     return torch.nan_to_num(deficit.sum(dim=1), nan=0.0)
 
@@ -8134,6 +8145,89 @@ class feet_touchdown_velocity:
             self.prev_vz.zero_()
         else:
             self.prev_vz[env_ids] = 0.0
+
+
+def _qdd_sole_corners(env: ManagerBasedRlEnv, body_ids, site_ids) -> torch.Tensor:
+    """[F, 4, 3]: the outermost points of each sole (front / back x left / right) in the foot's frame, seen
+    from the foot site (on the sole). From the collision geoms: a box (v1.1) or a mesh (v2.0)."""
+    import mujoco
+    import numpy as np
+
+    m = env.sim.mj_model
+    robot = env.scene["robot"]
+    out = []
+    for b_local, s_local in zip(body_ids, site_ids):
+        b = int(robot.indexing.body_ids[b_local])
+        site = m.site_pos[int(robot.indexing.site_ids[s_local])]
+        pts = []
+        for g in range(m.ngeom):
+            if m.geom_bodyid[g] != b or not (m.geom_contype[g] or m.geom_conaffinity[g]):
+                continue
+            if m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX:
+                p = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * m.geom_size[g]
+            else:
+                k = m.geom_dataid[g]
+                p = m.mesh_vert[m.mesh_vertadr[k] : m.mesh_vertadr[k] + m.mesh_vertnum[k]]
+            rot = np.zeros(9)
+            mujoco.mju_quat2Mat(rot, m.geom_quat[g])
+            pts.append(p @ rot.reshape(3, 3).T + m.geom_pos[g])
+        pts = np.concatenate(pts)
+        sole = pts[pts[:, 2] < pts[:, 2].min() + 1e-3]
+        out.append([sole[np.argmax(sole[:, 0] * sx + sole[:, 1] * sy)] - site for sx in (1, -1) for sy in (1, -1)])
+    return torch.tensor(np.array(out), dtype=torch.float32, device=env.device)
+
+
+class qdd_quiet_descent:
+    """COST (>= 0, (m/s)^2): how much faster a corner of a sole comes down than a braking curve that reaches the
+    floor at ``v_floor``: excess over sqrt(v_floor^2 + 2 brake h), worst corner of each foot, squared, summed.
+
+    ``feet_touchdown_velocity`` pays once per footfall, for the middle of the sole one step (up to 8 mm) before
+    the contact. This one has a slope over the whole descent and sees the toe that slaps down after the heel."""
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+        robot = env.scene["robot"]
+        self.bodies = robot.find_bodies(["l_foot", "r_foot"], preserve_order=True)[0]
+        self.corners = _qdd_sole_corners(env, self.bodies, cfg.params["asset_cfg"].site_ids)
+
+    def __call__(
+        self,
+        env: ManagerBasedRlEnv,
+        v_floor: float,
+        brake: float,
+        asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+        height_sensor_name: str | None = None,
+        height_offset: float = 0.0,
+    ) -> torch.Tensor:
+        from mjlab.utils.lab_api.math import quat_apply
+
+        d = env.scene[asset_cfg.name].data
+        quat = d.body_link_quat_w[:, self.bodies].unsqueeze(2).expand(-1, -1, 4, -1)
+        r = quat_apply(quat, self.corners.expand(env.num_envs, -1, -1, -1))  # [B, 2, 4, 3]
+        w = d.body_link_ang_vel_w[:, self.bodies].unsqueeze(2)
+        v_site = d.site_lin_vel_w[:, asset_cfg.site_ids, 2].unsqueeze(-1)
+        vz = v_site + w[..., 0] * r[..., 1] - w[..., 1] * r[..., 0]
+        h = qdd_sole_height(env, asset_cfg, height_sensor_name, height_offset).unsqueeze(-1) + r[..., 2]
+        allowed = torch.sqrt(v_floor**2 + 2.0 * brake * torch.clamp(h, min=0.0))
+        cost = torch.square(torch.clamp(-vz - allowed, min=0.0)).amax(dim=2).sum(dim=1)
+        return torch.nan_to_num(cost, nan=0.0)
+
+
+class qdd_ramp_weights:
+    """Curriculum: reward weights move from ``start`` to ``end`` over the first ``steps`` env steps of THIS run.
+    The counter that the *_STAGES of the walking tasks use goes on from the checkpoint when a run is resumed."""
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        self.first = self.last = None
+
+    def __call__(self, env: ManagerBasedRlEnv, env_ids, weights: dict[str, tuple[float, float]], steps: int):
+        now = env.common_step_counter
+        if self.first is None or now < self.last or now > self.last + 2000:  # the checkpoint was loaded
+            self.first = now
+        self.last = now
+        k = min(1.0, (now - self.first) / steps)
+        for name, (start, end) in weights.items():
+            env.reward_manager.get_term_cfg(name).weight = start + k * (end - start)
+        return torch.tensor([k])
 
 
 def feet_lateral_spacing(
