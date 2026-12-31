@@ -82,3 +82,15 @@ def test_task():
     assert got["up"] and got["down"] and max(got["up"]) > 0.05 and min(got["down"]) < -0.05
     assert got["mirror"] < 1e-6
     assert all(v <= 1e-6 for v in got["worst"].values()), got["worst"]
+
+
+def test_yatai_video_shows_stairs():
+    """yatai's videos run the play env with ONE robot: it must stand in front of stairs, not on the flat type."""
+    from mjlab_microduck.tasks import qdd_biped_stairs as S
+
+    cfg = S.make_qdd_biped_stairs_env_cfg(play=True)
+    gen = cfg.scene.terrain.terrain_generator
+    assert list(gen.sub_terrains) == ["up"]
+    to_step = gen.sub_terrains["up"].platform_width / 2
+    start, speed = S.PLAY_SCHEDULE[1][:2]
+    assert (4.0 - start) * speed > to_step + 3 * S.PLAY_TREAD  # three steps within the 4 s of a video

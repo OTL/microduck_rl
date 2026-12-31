@@ -10850,14 +10850,18 @@ def qdd_foothold_edge(env: ManagerBasedRlEnv, sensor_name: str, height_sensor_na
     scan = env.scene[height_sensor_name]
     d, f = scan.data, contact.shape[1]
     h = d.frame_pos_w[:, :, 2:3] - d.hit_pos_w[..., 2].view(contact.shape[0], f, -1)
-    return ((h > drop).float().mean(dim=-1) * contact.float()).sum(dim=1)
+    cost = ((h > drop).float().mean(dim=-1) * contact.float()).sum(dim=1)
+    env.extras.setdefault("log", {})["Metrics/foothold_edge"] = cost.mean()
+    return cost
 
 
 def qdd_feet_stumble(env: ManagerBasedRlEnv, sensor_name: str, ratio: float = 2.0, min_n: float = 10.0) -> torch.Tensor:
     """COST: feet pushed sideways more than ``ratio`` x upwards (a toe against a riser)."""
     f = env.scene[sensor_name].data.force
     side = torch.norm(f[..., :2], dim=-1)
-    return torch.nan_to_num(((side > ratio * f[..., 2].abs()) & (side > min_n)).float()).sum(dim=1)
+    cost = torch.nan_to_num(((side > ratio * f[..., 2].abs()) & (side > min_n)).float()).sum(dim=1)
+    env.extras.setdefault("log", {})["Metrics/stumble"] = cost.mean()
+    return cost
 
 
 def qdd_swing_height_over_steps(

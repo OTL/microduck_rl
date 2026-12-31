@@ -78,7 +78,11 @@ AXIS = dict(
     rel_axis_turn=0.12,
     axis_forward=(0.2, 0.6),
 )
-PLAY_SCHEDULE = ((0.0, 0.0, 0.0, 0.0), (1.0, 0.4, 0.0, 0.0), (18.0, 0.0, 0.0, 0.0))
+# The play env is what yatai's videos show: one robot, 4 s every 15 minutes and 12 s at the end. One flight of
+# stairs up, the same in every video, 0.4 m in front of the robot, walking from the start (with the terrains of
+# the training, one robot stands on "flat", the first type, and 4 s end before the first step).
+PLAY_SCHEDULE = ((0.0, 0.0, 0.0, 0.0), (0.3, 0.5, 0.0, 0.0), (18.0, 0.0, 0.0, 0.0))
+PLAY_STEP, PLAY_TREAD, PLAY_PLATFORM = 0.10, 0.30, 0.8  # m
 
 
 def stairs_terrains_cfg(size: float, rows: int) -> TerrainGeneratorCfg:
@@ -124,8 +128,19 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
     # --- terrain
     old = cfg.scene.terrain.terrain_generator
-    cfg.scene.terrain.terrain_generator = stairs_terrains_cfg(old.size[0], old.num_rows)
-    cfg.scene.terrain.terrain_generator.difficulty_range = (0.3, 0.9) if play else old.difficulty_range
+    terrain = cfg.scene.terrain.terrain_generator = stairs_terrains_cfg(old.size[0], old.num_rows)
+    terrain.difficulty_range = old.difficulty_range
+    if play:
+        up = terrain_gen.BoxInvertedPyramidStairsTerrainCfg(
+            proportion=1.0,
+            step_height_range=(PLAY_STEP, PLAY_STEP),
+            step_width=PLAY_TREAD,
+            platform_width=PLAY_PLATFORM,
+            border_width=BORDER,
+        )
+        terrain.sub_terrains, terrain.num_rows, terrain.num_cols = {"up": up}, 1, 1
+        cfg.events["reset_base"].params["pose_range"] = {"z": (0.01, 0.01)}  # facing the steps (+x)
+        cfg.viewer.azimuth, cfg.viewer.elevation, cfg.viewer.distance = 60.0, -15.0, 2.0
 
     # --- sensors: the map; the ground under the whole sole, cast from 40 cm above it (the scans of the rough
     # task start at or 5 cm above the sole: inside the next step)
