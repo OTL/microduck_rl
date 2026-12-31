@@ -49,7 +49,11 @@ def test_quiet_task_resumes_the_walking_policy():
     # walk_rough_a1 was trained by the task without the controller's gravity filter
     assert load_rl_cfg(ROUGH + R.QUIET_SUFFIX).experiment_name == load_rl_cfg(R.ROUGH_REAL_TASK_ID).experiment_name
     assert "soft_peak" not in walk.rewards["gait_swing_height"].params
-    assert all(w < 0 for w in R.QUIET_WEIGHTS.values())
+    for w in (R.QUIET_START, R.QUIET_WEIGHTS):
+        assert all((v > 0) == k.startswith("follow_") for k, v in w.items())
+    # its own copy of the settings: the walking tasks keep theirs
+    assert load_rl_cfg(ROUGH + R.QUIET_SUFFIX).algorithm.entropy_coef == R.QUIET_ENTROPY
+    assert load_rl_cfg(ROUGH).algorithm.entropy_coef == 0.01
 
 
 def test_descent_cost():

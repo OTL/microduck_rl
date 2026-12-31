@@ -163,20 +163,33 @@ RUN_PLAY_SCHEDULE = (
 # Measured before: the soles come down at 0.45 m/s on both robots, what the sin(pi p) swing reference asks for. ---
 QUIET_SUFFIX = "Quiet"  # ...RealQuiet, ...RealImuQuiet
 QUIET_ITERATIONS = 1_000  # at most
-QUIET_SWING_PEAK = 0.4  # share of the swing at the apex: more time to come down
-QUIET_V_FLOOR, QUIET_BRAKE = 0.08, 5.0  # m/s, m/s^2: allowed at 1 cm 0.33 m/s, at the floor 0.08
+QUIET_SWING_PEAK = 0.33  # share of the swing at the apex: more time to come down (run 1: 0.4)
+# m/s, m/s^2: allowed at 5 mm 0.18 m/s, at the floor 0.05. Run 1 had 0.08, 5.0 (0.24 at 5 mm, one policy step
+# before the floor) and its soles landed at 0.25: without the exploration noise it hardly paid any more.
+QUIET_V_FLOOR, QUIET_BRAKE = 0.05, 3.0
 QUIET_RAMP_IT = 200
 QUIET_SWING_STD_SCALE = 0.7  # of GAIT_HEIGHT_STD: feet that stay on the floor got 80 % of the swing reward
-# weight at the end of the ramp; the start is the walking task's own weight (0 for the new terms). quiet_descent:
-# with -60 a v2.0 that stands still earned nearly as much as one that walks (10.0 / 10.3 per step on the rough
-# ground, moving commands only); the walking policy pays about 0.9 at the start with these.
-QUIET_WEIGHTS = {
+# Two runs, each made to resume the one before; the weights move over the first QUIET_RAMP_IT iterations.
+# Run 1 (from the walking policy) ended at QUIET_START: the impacts fell to 30 % (v1.1) and 35 % (v2.0) and stopped
+# improving after 500 iterations, and the robots went sideways and back at 70 - 80 % of the command.
+# Run 2 (from run 1) asks for more of both. Not more quiet alone: with -60 and the follow rewards of the walking
+# task a v2.0 that stands still earned nearly as much as one that walks (10.0 / 10.3 per step, moving commands).
+QUIET_START = {
     "quiet_descent": -30.0 if qdd_v2.V2 else -40.0,
     "touchdown_velocity": -10.0,
     "foot_slip": -3.0,
     "action_rate_l2": -0.4,
     "joint_speed": -0.003,
+    "follow_lin": FOLLOW_LIN_WEIGHT,
+    "follow_ang": FOLLOW_ANG_WEIGHT,
 }
+QUIET_WEIGHTS = QUIET_START | {
+    "quiet_descent": 1.5 * QUIET_START["quiet_descent"],
+    "action_rate_l2": -0.3,  # the largest cost of run 1 (-1.2), most of it the exploration noise
+    "follow_lin": 2.0 * FOLLOW_LIN_WEIGHT,
+    "follow_ang": 2.0 * FOLLOW_ANG_WEIGHT,
+}
+QUIET_ENTROPY = 0.005  # half of the walking task: less noise in the landings
 FLAT_SCAN_NOISE_M = 0.05  # see mdp.height_scan_blurred
 MIN_FOLLOW_TO_CLIMB = 0.6
 
@@ -404,13 +417,11 @@ def _quiet(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
     )
     if play:
         return
-    start = {name: r[name].weight for name in QUIET_WEIGHTS}
-    stages = cfg.curriculum.pop("action_rate_weight").params["weight_stages"]
-    start["action_rate_l2"] = stages[-1]["weight"]
+    cfg.curriculum.pop("action_rate_weight")
     cfg.curriculum["quiet_weights"] = CurriculumTermCfg(
         func=microduck_mdp.qdd_ramp_weights,
         params={
-            "weights": {n: (start[n], w) for n, w in QUIET_WEIGHTS.items()},
+            "weights": {n: (QUIET_START[n], w) for n, w in QUIET_WEIGHTS.items()},
             "steps": QUIET_RAMP_IT * NUM_STEPS_PER_ENV,
         },
     )
