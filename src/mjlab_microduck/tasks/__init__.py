@@ -717,6 +717,28 @@ register_mjlab_task(
     ),
     runner_cls=QddRoughRealImuOnPolicyRunner,
 )
+
+# Quiet walking: resumes a run of the task without "Quiet" (same experiment name, same policy inputs)
+from .qdd_biped_real import QUIET_ENTROPY, QUIET_ITERATIONS, QUIET_SUFFIX, make_qdd_biped_quiet_env_cfg  # noqa: E402
+
+_QDD_QUIET_TASK_IDS = []
+for _kind, _imu, _base, _runner, _exp in (
+    ("flat", False, _QDD_FLAT_REAL_TASK_ID, QddFlatRealOnPolicyRunner, _QDD_REAL_EXPERIMENT),
+    ("rough", False, _QDD_ROUGH_REAL_TASK_ID, QddRoughRealOnPolicyRunner, _QDD_REAL_EXPERIMENT),
+    ("flat", True, _QDD_FLAT_REAL_IMU_TASK_ID, QddFlatRealImuOnPolicyRunner, _QDD_REAL_IMU_EXPERIMENT),
+    # v1.1's best walking policy (rough_a1) is a run of the task without "Imu"; the Imu one matches the controller
+    ("rough", True, _QDD_ROUGH_REAL_IMU_TASK_ID, QddRoughRealImuOnPolicyRunner, _QDD_REAL_IMU_EXPERIMENT if _qdd_v2.V2 else _QDD_REAL_EXPERIMENT),
+):
+    _QDD_QUIET_TASK_IDS.append(_base + QUIET_SUFFIX)
+    _rl = _arms_rl(QddBipedRlCfg, experiment_name=_exp, run_name=f"{_kind}_quiet", max_iterations=QUIET_ITERATIONS)
+    _rl.algorithm.entropy_coef = QUIET_ENTROPY
+    register_mjlab_task(
+        task_id=_base + QUIET_SUFFIX,
+        env_cfg=make_qdd_biped_quiet_env_cfg(_kind, imu=_imu),
+        play_env_cfg=make_qdd_biped_quiet_env_cfg(_kind, play=True, imu=_imu),
+        rl_cfg=_rl,
+        runner_cls=type("Quiet" + _runner.__name__, (_runner,), {"_task": _base + QUIET_SUFFIX}),
+    )
 if _qdd_v2.V2:
     from .qdd_biped_real import RUN_ITERATIONS, RUN_REAL_IMU_TASK_ID, make_qdd_biped_run_real_imu_env_cfg
 
@@ -891,6 +913,7 @@ if _qdd_v2.V2:
         RUN_REAL_IMU_TASK_ID,
         _QDD_GETUP_REAL_TASK_ID,
         _QDD_JUMP_REAL_TASK_ID,
+        *_QDD_QUIET_TASK_IDS,
     ):
         if _id in _registry._REGISTRY:  # the jump and the get-up need their v2.0 reference motions first
             _registry._REGISTRY[_id + _qdd_v2.TASK_SUFFIX] = _registry._REGISTRY[_id]

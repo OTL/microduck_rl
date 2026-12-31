@@ -33,6 +33,7 @@ The actor's 53 inputs and 14 outputs are unchanged: the controller runs it like 
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from dataclasses import replace
 from functools import partial
 
@@ -41,6 +42,7 @@ from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp import dr
 from mjlab.managers import CurriculumTermCfg, EventTermCfg, ObservationTermCfg, RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
+from mjlab.tasks.velocity import mdp
 
 from mjlab_microduck.robot import qdd_biped_constants as rc
 from mjlab_microduck.robot import qdd_v2
@@ -76,7 +78,9 @@ BUS_LIMIT_A = 42.0  # [safety] bus_limit_a, the controller's torque limiter
 # Command delay in 5 ms physics steps: Pi -> CAN 6 ms + driver loop 2.3 ms, per env. The
 # state side (one step on the encoders, the 20 ms velocity average) and the target ramp are
 # in mdp.QddRealJointPositionAction.
-COMMAND_DELAY_STEPS = (1, 3)
+# 2026-12-31: 0-3 steps (1-3 before): with the motor-side speed reading (c9b903f) the ankles here were 5 ms behind
+# the controller (robo sim_bridge/tools/response_check.py). WALK_KD_RANGE: the driver's own 2.3 ms takes kp x delay from kd.
+COMMAND_DELAY_STEPS = (0, 3)
 # Leg flex seen from the motors, Nm/rad (what reproduced the hum and the stops of the
 # 2026-12-27 floor tests in the robo repo's sim bridge: 80-150, ankles 45-60).
 FLEX_STIFFNESS_RANGE = (80.0, 400.0)
@@ -86,6 +90,7 @@ BACKLASH_HALF_RAD = (0.0015, 0.003)  # half of 0.17-0.34 deg play
 GRAVITY_FILTER_KP = (0.5, 1.5)  # 1/s
 IMU_FLEX_STIFFNESS_RANGE = (60.0, 250.0)
 KD_RANGE = (0.7, 1.2)
+WALK_KD_RANGE = (0.55, 1.1)
 ENCODER_BIAS = (-0.03, 0.03)  # rad: the ankle zeros were off by 1.0 / 1.35 deg
 TORSO_MASS_RANGE = (0.9, 1.2)  # wiring, covers: the built torso is ~0.1 kg over the model
 # The legs remade on 2026-12-28 (robo PR #389, robot/generated/biped_arms.xml): left leg
@@ -104,7 +109,7 @@ if qdd_v2.V2:  # nothing is measured yet: v1.1's flex and delays scaled up, wide
     # from one step less than v1.1: the light joints (hip yaw, elbow) of the controller were 3 - 6 ms ahead of the training
     COMMAND_DELAY_STEPS = (0, 3)
     # the driver's own delay (0.75 - 1.5 ms assumed) takes kp x delay from the damping: a quarter at the light joints
-    KD_RANGE = (0.5, 1.1)
+    KD_RANGE = WALK_KD_RANGE = (0.5, 1.1)
     IMU_FLEX_STIFFNESS_RANGE = FLEX_STIFFNESS_RANGE  # the Imu tasks are the ones that match the controller
 TORSO_COM_RANGE = {0: (-0.025, 0.025), 1: (-0.015, 0.015), 2: (-0.02, 0.03)}  # m
 
@@ -153,6 +158,38 @@ RUN_PLAY_SCHEDULE = (
     (14.0, 1.0, 0.0, 0.3),
     (17.0, 0.0, 0.0, 0.0),
 )
+# --- Quiet walking (2026-12-31, both robots): resumed from a walking policy, same policy inputs. The simulation has
+# no sound; robo sim_bridge/tools/noise_check.py measures the energy of the footfalls, the scraping and the motors.
+# Measured before: the soles come down at 0.45 m/s on both robots, what the sin(pi p) swing reference asks for. ---
+QUIET_SUFFIX = "Quiet"  # ...RealQuiet, ...RealImuQuiet
+QUIET_ITERATIONS = 1_000  # at most
+QUIET_SWING_PEAK = 0.33  # share of the swing at the apex: more time to come down (run 1: 0.4)
+# m/s, m/s^2: allowed at 5 mm 0.18 m/s, at the floor 0.05. Run 1 had 0.08, 5.0 (0.24 at 5 mm, one policy step
+# before the floor) and its soles landed at 0.25: without the exploration noise it hardly paid any more.
+QUIET_V_FLOOR, QUIET_BRAKE = 0.05, 3.0
+QUIET_RAMP_IT = 200
+QUIET_SWING_STD_SCALE = 0.7  # of GAIT_HEIGHT_STD: feet that stay on the floor got 80 % of the swing reward
+# Two runs, each made to resume the one before; the weights move over the first QUIET_RAMP_IT iterations.
+# Run 1 (from the walking policy) ended at QUIET_START: the impacts fell to 30 % (v1.1) and 35 % (v2.0) and stopped
+# improving after 500 iterations, and the robots went sideways and back at 70 - 80 % of the command.
+# Run 2 (from run 1) asks for more of both. Not more quiet alone: with -60 and the follow rewards of the walking
+# task a v2.0 that stands still earned nearly as much as one that walks (10.0 / 10.3 per step, moving commands).
+QUIET_START = {
+    "quiet_descent": -30.0 if qdd_v2.V2 else -40.0,
+    "touchdown_velocity": -10.0,
+    "foot_slip": -3.0,
+    "action_rate_l2": -0.4,
+    "joint_speed": -0.003,
+    "follow_lin": FOLLOW_LIN_WEIGHT,
+    "follow_ang": FOLLOW_ANG_WEIGHT,
+}
+QUIET_WEIGHTS = QUIET_START | {
+    "quiet_descent": 1.5 * QUIET_START["quiet_descent"],
+    "action_rate_l2": -0.3,  # the largest cost of run 1 (-1.2), most of it the exploration noise
+    "follow_lin": 2.0 * FOLLOW_LIN_WEIGHT,
+    "follow_ang": 2.0 * FOLLOW_ANG_WEIGHT,
+}
+QUIET_ENTROPY = 0.005  # half of the walking task: less noise in the landings
 FLAT_SCAN_NOISE_M = 0.05  # see mdp.height_scan_blurred
 MIN_FOLLOW_TO_CLIMB = 0.6
 
@@ -268,7 +305,7 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, imu: bool) -> None:
         params={
             "asset_cfg": SceneEntityCfg("robot", joint_names=(r".*",)),
             "operation": "scale",
-            "ranges": KD_RANGE,
+            "ranges": WALK_KD_RANGE,
         },
     )
     cfg.events["encoder_bias"].params["bias_range"] = ENCODER_BIAS
@@ -358,6 +395,42 @@ def _run(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
         std = r["pose"].params[key]
         r["pose"].params[key] = {**std, r".*hip_pitch.*": 0.7, r".*knee.*": 0.7, r".*ankle.*": 0.5}
     r["arm_swing"].params["v_full"] = 1.0
+
+
+def _quiet(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
+    """A walking task -> its quiet version (see QUIET_* above)."""
+    r = cfg.rewards
+    swing = r["gait_swing_height"].params
+    sensor = {k: swing[k] for k in ("height_sensor_name", "height_offset") if k in swing}
+    for key in ("gait_swing_height", "swing_clearance"):
+        r[key].params["soft_peak"] = QUIET_SWING_PEAK
+    swing["std"] *= QUIET_SWING_STD_SCALE
+    r["quiet_descent"] = RewardTermCfg(
+        func=microduck_mdp.qdd_quiet_descent,
+        weight=0.0,
+        params={"v_floor": QUIET_V_FLOOR, "brake": QUIET_BRAKE, "asset_cfg": deepcopy(swing["asset_cfg"]), **sensor},
+    )
+    r["joint_speed"] = RewardTermCfg(  # gears and bearings
+        func=mdp.joint_vel_l2,
+        weight=0.0,
+        params={"asset_cfg": SceneEntityCfg("robot", joint_names=tuple(rc.QDD_JOINT_NAMES))},
+    )
+    if play:
+        return
+    cfg.curriculum.pop("action_rate_weight")
+    cfg.curriculum["quiet_weights"] = CurriculumTermCfg(
+        func=microduck_mdp.qdd_ramp_weights,
+        params={
+            "weights": {n: (QUIET_START[n], w) for n, w in QUIET_WEIGHTS.items()},
+            "steps": QUIET_RAMP_IT * NUM_STEPS_PER_ENV,
+        },
+    )
+
+
+def make_qdd_biped_quiet_env_cfg(kind: str, play: bool = False, imu: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = _make(kind, play, imu)
+    _quiet(cfg, play)
+    return cfg
 
 
 def _make(kind: str, play: bool, imu: bool = False) -> ManagerBasedRlEnvCfg:
