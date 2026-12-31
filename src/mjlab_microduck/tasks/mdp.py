@@ -10838,3 +10838,95 @@ def qdd_terrain_levels_follow(
         if mask.any():
             out[name] = levels[mask].mean()
     return out
+
+
+# --- stairs with a floor map (tasks/qdd_biped_stairs.py) ---
+
+
+def qdd_foothold_edge(env: ManagerBasedRlEnv, sensor_name: str, height_sensor_name: str, drop: float) -> torch.Tensor:
+    """COST in [0, 2]: share of each loaded sole that has no ground within ``drop`` m under it (over the
+    edge of a step), summed over the feet. ``height_sensor_name``: a scan of points under the whole sole."""
+    contact = env.scene[sensor_name].data.found > 0  # [B, F]
+    scan = env.scene[height_sensor_name]
+    d, f = scan.data, contact.shape[1]
+    h = d.frame_pos_w[:, :, 2:3] - d.hit_pos_w[..., 2].view(contact.shape[0], f, -1)
+    return ((h > drop).float().mean(dim=-1) * contact.float()).sum(dim=1)
+
+
+def qdd_feet_stumble(env: ManagerBasedRlEnv, sensor_name: str, ratio: float = 2.0, min_n: float = 10.0) -> torch.Tensor:
+    """COST: feet pushed sideways more than ``ratio`` x upwards (a toe against a riser)."""
+    f = env.scene[sensor_name].data.force
+    side = torch.norm(f[..., :2], dim=-1)
+    return torch.nan_to_num(((side > ratio * f[..., 2].abs()) & (side > min_n)).float()).sum(dim=1)
+
+
+def qdd_swing_height_over_steps(
+    env: ManagerBasedRlEnv,
+    around_sensor_name: str,
+    swing_height: float,
+    std: float,
+    height_sensor_name: str,
+    command_name: str = "gait",
+    soft_peak: float | None = None,
+) -> torch.Tensor:
+    """REWARD in [0, 1]: gait_foot_height_tracking that lets a swing foot go higher next to a step. Free band
+    [h_ref, h_ref + (highest ground around the foot - ground under it)]: on flat ground the band is a point
+    and this is the same reward; in front of a 20 cm riser, or just past the edge on the way down, a sole 20 cm
+    above the ground under it costs nothing (with the point, lifting over it cost the whole reward).
+    ``around_sensor_name``: scan of the ground before and behind each foot."""
+    scan, near = env.scene[height_sensor_name].data, env.scene[around_sensor_name].data
+    n, f = scan.heights.shape
+    h = scan.heights
+    under = scan.frame_pos_w[:, :, 2] - h
+    top = near.hit_pos_w[..., 2].view(n, f, -1).amax(dim=-1)
+    room = torch.clamp(torch.nan_to_num(top - under, nan=0.0), 0.0, 0.4)
+    swing, progress, _ = qdd_gait_schedule(env, command_name)
+    sw = swing.float()
+    h_ref = sw * swing_height * qdd_swing_profile(progress, soft_peak)
+    h = torch.clamp(h, min=0.0)
+    err = torch.clamp(h_ref - h, min=0.0) + torch.clamp(h - h_ref - room * sw, min=0.0)
+    env.extras["log"]["Metrics/swing_foot_height_mean"] = (h * sw).sum() / torch.clamp(sw.sum(), min=1.0)
+    return torch.nan_to_num(torch.exp(-torch.square(err / std)).mean(dim=1), nan=0.0)
+
+
+def qdd_torso_low_over_soles(env: ManagerBasedRlEnv, minimum: float, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    """TERMINATION: torso origin less than ``minimum`` m above the lower sole."""
+    d = env.scene[asset_cfg.name].data
+    return d.root_link_pos_w[:, 2] - d.site_pos_w[:, asset_cfg.site_ids, 2].amin(dim=1) < minimum
+
+
+class StairsVelocityCommand(DirectionalVelocityCommand):
+    """DirectionalVelocityCommand that only asks for forward walking (with a little turning) on the terrain
+    types ``forward_only_types`` from row ``forward_only_level`` on: the map sees the steps in front."""
+
+    cfg: "StairsVelocityCommandCfg"
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        super()._resample_command(env_ids)
+        terrain, c, dev = self._env.scene.terrain, self.cfg, self.device
+        if len(env_ids) == 0 or terrain is None or terrain.cfg.terrain_generator is None:
+            return
+        names = list(terrain.cfg.terrain_generator.sub_terrains.keys())
+        kinds = torch.tensor([n in c.forward_only_types for n in names], device=dev)
+        on = kinds[terrain.terrain_types[env_ids]] & (terrain.terrain_levels[env_ids] >= c.forward_only_level)
+        ids = env_ids[on & ~self.is_standing_env[env_ids]]
+        if len(ids) == 0:
+            return
+        lo, hi = c.axis_forward
+        cmd = torch.zeros(len(ids), 3, device=dev)
+        cmd[:, 0] = lo + (hi - lo) * torch.rand(len(ids), device=dev)
+        turn = (2.0 * torch.rand(len(ids), device=dev) - 1.0) * c.forward_only_turn
+        cmd[:, 2] = torch.where(torch.rand(len(ids), device=dev) < 0.5, turn, torch.zeros_like(turn))
+        self.vel_command_b[ids] = cmd
+        self.vel_command_w[ids] = cmd
+        self.is_world_env[ids] = False
+
+
+@_dataclass(kw_only=True)
+class StairsVelocityCommandCfg(DirectionalVelocityCommandCfg):
+    forward_only_types: tuple[str, ...] = ()
+    forward_only_level: int = 0
+    forward_only_turn: float = 0.25  # rad/s
+
+    def build(self, env: ManagerBasedRlEnv) -> StairsVelocityCommand:
+        return StairsVelocityCommand(self, env)

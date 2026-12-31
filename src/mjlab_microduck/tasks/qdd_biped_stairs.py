@@ -1,0 +1,230 @@
+"""mochi v2.0 walking on stairs and high rough ground with a map of the floor in front of it:
+Mjlab-Velocity-Stairs-QddBipedArmsRealImu-MochiV2 (2026-12-31, OTL: "look at the floor while walking, so
+that it can handle stairs and rougher ground").
+
+The blind rough policies stop at 4 cm blocks. Here:
+  - the actor sees the floor map (qdd_floor_map.py) after its 53 walking inputs, the critic one without errors;
+  - it resumes a finished v2.0 walking policy (the quiet one, model_4997): the runner widens the first
+    layer with zeros, so iteration 0 walks as before and only the map has to be learned;
+  - terrain: stairs up and down (treads 25 and 30 cm, up to 20 cm high: Japanese houses allow 23, public
+    stairs 16-18), blocks up to 10 cm, boards up to 8 cm, ramps, flat;
+  - on higher stairs only forward commands: the camera looks forward;
+  - the foot clearance is measured from the highest ground under the whole sole, a sole that hangs over an
+    edge costs, so does kicking a riser;
+  - wider pose terms: a 20 cm step needs the knee at 95 deg.
+Not in here: the neck joint (the camera angle is fixed at 50 deg down in the controller's sim)."""
+
+from __future__ import annotations
+
+import mjlab.terrains as terrain_gen
+from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.managers import ObservationTermCfg, RewardTermCfg, TerminationTermCfg
+from mjlab.managers.scene_entity_config import SceneEntityCfg
+from mjlab.sensor import ObjRef, TerrainHeightSensorCfg
+from mjlab.terrains.terrain_generator import TerrainGeneratorCfg
+
+from mjlab_microduck.robot.qdd_biped_constants import FOOT_SITES, TORSO_BODY
+from mjlab_microduck.tasks import mdp as microduck_mdp
+from mjlab_microduck.tasks import qdd_biped_real as R
+from mjlab_microduck.tasks import qdd_floor_map as fm
+from mjlab_microduck.tasks.qdd_box_terrains import BoxRampsTerrainCfg
+
+TASK_ID = "Mjlab-Velocity-Stairs-QddBipedArmsRealImu"
+RUN_NAME = "stairs"
+ITERATIONS = 3_000
+MIN_STD = 0.3  # exploration noise after the resume (the quiet policy ended at 0.17)
+ENTROPY = 0.008
+
+STEP_MAX = 0.20  # m
+BLOCK_MAX = 0.10
+BOARD_MAX = 0.08
+TREADS = (0.25, 0.30)
+PLATFORM, BORDER = 1.2, 0.3
+STAIR_TYPES = tuple(f"{d}_{round(100 * t)}" for d in ("down", "up") for t in TREADS)
+FORWARD_ONLY_LEVEL = 3  # stairs from this row on (about 7 cm): forward commands only
+
+# Errors of the robot's map (assumed; the controller's own map in the robo repo's simulation is the check)
+MAP_NOISE = dict(
+    shift_m=0.03,
+    yaw_rad=0.05,
+    raise_m=0.02,
+    tilt_rad=0.03,
+    cell_m=0.01,
+    spike_share=0.01,
+    spike_m=0.10,
+    redraw_s=3.0,
+    blind_share=0.08,
+)
+
+SOLE_X = (-0.085, -0.04, 0.0, 0.045, 0.09)  # m, under the sole (it is 187 x 86 mm)
+SOLE_Y = (-0.033, 0.0, 0.033)
+SOLE_LIFT = 0.4  # m
+AROUND_X = tuple(round(-0.30 + 0.05 * i, 2) for i in range(13))  # m before / behind the foot: the next steps
+EDGE_DROP = 0.025  # m: ground this far below the sole does not carry it
+TORSO_LOW = 0.33  # m above the LOWER sole
+
+EDGE_WEIGHT = -1.5
+STUMBLE_WEIGHT = -1.0
+POSE_STD = {r".*hip_pitch.*": 0.8, r".*knee.*": 0.8, r".*ankle.*": 0.45}
+# the quiet terms stay at a third: learn the steps first, make it quiet again afterwards
+QUIET_SHARE = 0.33
+AXIS = dict(
+    rel_axis_forward=0.45,
+    rel_axis_backward=0.05,
+    rel_axis_lateral=0.08,
+    rel_axis_turn=0.12,
+    axis_forward=(0.2, 0.6),
+)
+PLAY_SCHEDULE = ((0.0, 0.0, 0.0, 0.0), (1.0, 0.4, 0.0, 0.0), (18.0, 0.0, 0.0, 0.0))
+
+
+def stairs_terrains_cfg(size: float, rows: int) -> TerrainGeneratorCfg:
+    sub = {
+        "flat": terrain_gen.BoxFlatTerrainCfg(proportion=0.08),
+        "boards": terrain_gen.BoxRandomSpreadTerrainCfg(
+            proportion=0.12,
+            num_boxes=60,
+            box_width_range=(0.1, 0.5),
+            box_length_range=(0.1, 0.5),
+            box_height_range=(0.01, BOARD_MAX),
+            platform_width=0.8,
+            border_width=0.25,
+        ),
+        "ramps": BoxRampsTerrainCfg(proportion=0.08, slope_deg_range=(0.0, 12.0)),
+        "grid": terrain_gen.BoxRandomGridTerrainCfg(
+            proportion=0.16, grid_width=0.35, grid_height_range=(0.01, BLOCK_MAX), platform_width=1.0
+        ),
+    }
+    kinds = dict(down=terrain_gen.BoxPyramidStairsTerrainCfg, up=terrain_gen.BoxInvertedPyramidStairsTerrainCfg)
+    for name in STAIR_TYPES:
+        d, tread = name.split("_")
+        sub[name] = kinds[d](
+            proportion=0.16 if d == "up" else 0.12,
+            step_height_range=(0.02, STEP_MAX),
+            step_width=int(tread) / 100,
+            platform_width=PLATFORM,
+            border_width=BORDER,
+        )
+    return TerrainGeneratorCfg(
+        size=(size, size),
+        border_width=10.0,
+        num_rows=rows,
+        num_cols=len(sub),
+        curriculum=True,
+        sub_terrains=sub,
+        add_lights=False,
+    )
+
+
+def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = R.make_qdd_biped_quiet_env_cfg("rough", play=play, imu=True)
+
+    # --- terrain
+    old = cfg.scene.terrain.terrain_generator
+    cfg.scene.terrain.terrain_generator = stairs_terrains_cfg(old.size[0], old.num_rows)
+    cfg.scene.terrain.terrain_generator.difficulty_range = (0.3, 0.9) if play else old.difficulty_range
+
+    # --- sensors: the map; the ground under the whole sole, cast from 40 cm above it (the scans of the rough
+    # task start at or 5 cm above the sole: inside the next step)
+    sensors = {s.name: s for s in cfg.scene.sensors}
+    under = fm.PointsPatternCfg(points=tuple((x, y) for x in SOLE_X for y in SOLE_Y), lift=SOLE_LIFT)
+    around = fm.PointsPatternCfg(points=tuple((x, 0.0) for x in AROUND_X), lift=SOLE_LIFT)
+    for name, pattern in (("foot_height_scan", under), ("sole_clearance_scan", under), ("step_scan", around)):
+        sensors[name] = TerrainHeightSensorCfg(
+            name=name,
+            frame=tuple(ObjRef(type="site", name=s, entity="robot") for s in FOOT_SITES),
+            pattern=pattern,
+            ray_alignment="yaw",
+            max_distance=3.0,
+            exclude_parent_body=True,
+            include_geom_groups=(0,),
+        )
+    sensors["floor_map"] = fm.FloorMapSensorCfg(
+        name="floor_map",
+        frame=ObjRef(type="body", name=TORSO_BODY, entity="robot"),
+        pattern=fm.PointsPatternCfg(points=fm.grid_points(), lift=fm.LIFT),
+        ray_alignment="yaw",
+        max_distance=4.0,
+        exclude_parent_body=True,
+        include_geom_groups=(0,),
+    )
+    cfg.scene.sensors = tuple(sensors.values())
+
+    # --- the map after the walking inputs
+    cfg.observations["actor"].terms["floor_map"] = ObservationTermCfg(
+        func=fm.FloorMapObs,
+        params={
+            "sensor_name": "floor_map",
+            "sole_sites": tuple(FOOT_SITES),
+            **(dict.fromkeys(MAP_NOISE, 0.0) if play else MAP_NOISE),
+        },
+    )
+    cfg.observations["critic"].terms["floor_map"] = ObservationTermCfg(
+        func=fm.true_floor_map, params={"sensor_name": "floor_map"}
+    )
+
+    # --- rewards
+    r = cfg.rewards
+    for t in r.values():  # heights are measured from the sole itself now
+        if t.params.get("height_offset"):
+            t.params["height_offset"] = 0.0
+    r["track_linear_velocity"] = RewardTermCfg(  # without the vertical speed: a flight of stairs has one
+        func=microduck_mdp.track_lin_vel_xy_exp,
+        weight=r["track_linear_velocity"].weight,
+        params={"command_name": "twist", "std": r["track_linear_velocity"].params["std"]},
+    )
+    r.pop("foot_swing_height")  # pays for ONE peak height over any ground
+    swing = r["gait_swing_height"].params
+    r["gait_swing_height"] = RewardTermCfg(
+        func=microduck_mdp.qdd_swing_height_over_steps,
+        weight=r["gait_swing_height"].weight,
+        params={"around_sensor_name": "step_scan", "command_name": "gait"}
+        | {k: swing[k] for k in ("swing_height", "std", "height_sensor_name", "soft_peak")},
+    )
+    for key in ("std_walking", "std_running"):
+        r["pose"].params[key] = {**r["pose"].params[key], **POSE_STD}
+    r["upright"].params["std"] = 0.35
+    contact = r["gait_contact"].params["sensor_name"]
+    r["foothold_edge"] = RewardTermCfg(
+        func=microduck_mdp.qdd_foothold_edge,
+        weight=EDGE_WEIGHT,
+        params={"sensor_name": contact, "height_sensor_name": "sole_clearance_scan", "drop": EDGE_DROP},
+    )
+    r["stumble"] = RewardTermCfg(
+        func=microduck_mdp.qdd_feet_stumble, weight=STUMBLE_WEIGHT, params={"sensor_name": contact}
+    )
+    if play:
+        cfg.commands["twist"].schedule = PLAY_SCHEDULE
+        cfg.commands["twist"].schedule_period_s = 20.0
+    else:
+        for name, w in R.QUIET_WEIGHTS.items():
+            if name in ("quiet_descent", "touchdown_velocity", "foot_slip", "joint_speed"):
+                w = QUIET_SHARE * w
+            cfg.curriculum["quiet_weights"].params["weights"][name] = (w, w)
+        twist = dict(vars(cfg.commands["twist"]))
+        twist.update(AXIS, forward_only_types=STAIR_TYPES, forward_only_level=FORWARD_ONLY_LEVEL)
+        cfg.commands["twist"] = microduck_mdp.StairsVelocityCommandCfg(**twist)
+
+    # --- a fall: the height above the lower sole, not above z = 0 (the pits of "up" are 1.4 m deep)
+    cfg.terminations["torso_low"] = TerminationTermCfg(
+        func=microduck_mdp.qdd_torso_low_over_soles,
+        params={"minimum": TORSO_LOW, "asset_cfg": SceneEntityCfg("robot", site_names=FOOT_SITES)},
+    )
+    return cfg
+
+
+def build_stairs_policy_io() -> dict:
+    io = R.build_real_policy_io(TASK_ID)
+    obs = io["observation"]
+    obs["terms"].append(fm.policy_io_term(obs["dim"]))
+    obs["dim"] += fm.SIZE
+    io["onnx"]["input"]["shape"] = [1, obs["dim"]]
+    return io
+
+
+def stairs_policy_io_onnx_metadata() -> dict[str, str]:
+    import hashlib
+    import json
+
+    text = json.dumps(build_stairs_policy_io(), indent=2) + "\n"
+    return {"policy_io": text, "policy_io_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}

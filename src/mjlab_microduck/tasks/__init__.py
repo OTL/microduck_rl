@@ -754,6 +754,43 @@ if _qdd_v2.V2:
         ),
         runner_cls=QddRunRealImuOnPolicyRunner,
     )
+
+    # Stairs with a floor map: resumes a walking run (same experiment name), the runner adds the map inputs
+    from . import qdd_biped_stairs as _stairs
+
+    class QddStairsOnPolicyRunner(MicroduckOnPolicyRunner):
+        def load(self, path: str, load_cfg=None, strict: bool = True, map_location=None) -> dict:
+            import tempfile
+
+            import torch
+
+            from .qdd_floor_map import widen_checkpoint
+
+            ckpt = torch.load(path, map_location="cpu", weights_only=False)
+            want = self.alg.actor.state_dict()["mlp.0.weight"].shape[1]
+            if ckpt["actor_state_dict"]["mlp.0.weight"].shape[1] == want:
+                return super().load(path, load_cfg, strict, map_location)
+            print(f"[stairs] {path}: a policy without the floor map, adding its inputs with weight 0")
+            with tempfile.NamedTemporaryFile(suffix=".pt") as f:
+                torch.save(widen_checkpoint(ckpt, _stairs.MIN_STD), f.name)
+                return super().load(f.name, load_cfg, strict, map_location)
+
+        def save(self, path: str, infos=None):
+            super().save(path, infos)
+            _attach_onnx_metadata(self, path, _stairs.stairs_policy_io_onnx_metadata, "policy_io (stairs)")
+
+    _rl = _arms_rl(
+        QddBipedRlCfg, experiment_name=_QDD_REAL_IMU_EXPERIMENT, run_name=_stairs.RUN_NAME, max_iterations=_stairs.ITERATIONS
+    )
+    _rl.algorithm.entropy_coef = _stairs.ENTROPY
+    _rl.algorithm.symmetry_cfg["data_augmentation_func"] = "mjlab_microduck.tasks.symmetry.qdd_biped_floor_map_symmetry"
+    register_mjlab_task(
+        task_id=_stairs.TASK_ID,
+        env_cfg=_stairs.make_qdd_biped_stairs_env_cfg(),
+        play_env_cfg=_stairs.make_qdd_biped_stairs_env_cfg(play=True),
+        rl_cfg=_rl,
+        runner_cls=QddStairsOnPolicyRunner,
+    )
 if _qdd_v2.HAS_JUMP:
     register_mjlab_task(
         task_id=_QDD_JUMP_ARMS_TASK_ID,
@@ -914,6 +951,7 @@ if _qdd_v2.V2:
         _QDD_GETUP_REAL_TASK_ID,
         _QDD_JUMP_REAL_TASK_ID,
         *_QDD_QUIET_TASK_IDS,
+        _stairs.TASK_ID,
     ):
         if _id in _registry._REGISTRY:  # the jump and the get-up need their v2.0 reference motions first
             _registry._REGISTRY[_id + _qdd_v2.TASK_SUFFIX] = _registry._REGISTRY[_id]
