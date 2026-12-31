@@ -96,7 +96,7 @@ def leg(d, sd):
     kz, az, so = KZ - ZR, AZ - KZ, SOLE - AZ
     x = [
         f'<body name="{sd}_hip_pitch_link" pos="{f(0, s*W/1000, 0)}">',
-        f'<joint name="{sd}_hip_pitch" axis="0 1 0" range="{f(-105*D, 60*D)}" armature="{a["rs02"]}"/>',
+        f'<joint name="{sd}_hip_pitch" axis="0 1 0" range="{f(-120*D, 60*D)}" armature="{a["rs02"]}"/>',
         inertial(hp, s),
         cyl((-24.5, 0, ZR), (26.5, 0, ZR), 28.5, s),
         box((-30, -38, -90), (46, 40, 28), s, WHITE),

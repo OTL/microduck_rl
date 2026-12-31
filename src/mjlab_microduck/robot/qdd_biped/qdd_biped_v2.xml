@@ -31,7 +31,7 @@
 <geom name="torso_collision" class="collision" type="box" pos="-0.011 0 0.239" size="0.059 0.1 0.104" rgba="0.9 0.9 0.87 1"/>
 <geom name="torso_deck_collision" class="collision" type="box" pos="-0.004 0 0.084" size="0.048 0.058 0.051" rgba="0.9 0.9 0.87 1"/>
 <body name="l_hip_pitch_link" pos="0 0.078 0">
-<joint name="l_hip_pitch" axis="0 1 0" range="-1.8326 1.0472" armature="0.0042"/>
+<joint name="l_hip_pitch" axis="0 1 0" range="-2.0944 1.0472" armature="0.0042"/>
 <inertial pos="-0.00371 -0.00212 -0.03875" mass="0.5616" fullinertia="0.00050236 0.00065743 0.00045519 7.39e-06 -1.787e-05 3.232e-05"/>
 <geom class="visual" type="cylinder" fromto="-0.0245 0 -0.048 0.0265 0 -0.048" size="0.0285" rgba="0.15 0.35 0.75 1"/>
 <geom class="visual" type="box" pos="0.008 0.001 -0.031" size="0.038 0.039 0.059" rgba="0.9 0.9 0.87 1"/>
@@ -60,7 +60,7 @@
 <site name="l_foot_site" pos="0 0 -0.05"/>
 </body></body></body></body></body>
 <body name="r_hip_pitch_link" pos="0 -0.078 0">
-<joint name="r_hip_pitch" axis="0 1 0" range="-1.8326 1.0472" armature="0.0042"/>
+<joint name="r_hip_pitch" axis="0 1 0" range="-2.0944 1.0472" armature="0.0042"/>
 <inertial pos="-0.00371 0.00212 -0.03875" mass="0.5616" fullinertia="0.00050236 0.00065743 0.00045519 -7.39e-06 -1.787e-05 -3.232e-05"/>
 <geom class="visual" type="cylinder" fromto="-0.0245 -0 -0.048 0.0265 -0 -0.048" size="0.0285" rgba="0.15 0.35 0.75 1"/>
 <geom class="visual" type="box" pos="0.008 -0.001 -0.031" size="0.038 0.039 0.059" rgba="0.9 0.9 0.87 1"/>
