@@ -360,3 +360,20 @@ yatai job bd237d006a6a41049023413ed064963b: {"task": "Mjlab-Getup-Chain-QddBiped
    5627.3s  IN_PROGRESS  {'iteration': 1081, 'total': 2000, 'reward': 0.48, 'length': 600}  約160.3円
    5642.3s  IN_PROGRESS  {'iteration': 1083, 'total': 2000, 'reward': 1.85, 'length': 600}  約160.8円
    5657.3s  IN_PROGRESS  {'iteration': 1087, 'total': 2000, 'reward': 1.81, 'length': 596.41}  約161.2円
+   5687.3s  IN_PROGRESS  {'iteration': 1090, 'total': 2000, 'reward': -0.21, 'length': 600}  約162.1円
+   5702.3s  IN_PROGRESS  {'iteration': 1095, 'total': 2000, 'reward': 1.44, 'length': 600}  約162.5円
+   5717.3s  IN_PROGRESS  {'iteration': 1097, 'total': 2000, 'reward': 1.65, 'length': 600}  約162.9円
+   5732.3s  IN_PROGRESS  {'iteration': 1102, 'total': 2000, 'reward': -0.72, 'length': 600}  約163.3円
+   5747.3s  IN_PROGRESS  {'iteration': 1104, 'total': 2000, 'reward': -0.53, 'length': 600}  約163.8円
+   5762.3s  IN_PROGRESS  {'iteration': 1106, 'total': 2000, 'reward': 0.19, 'length': 600}  約164.2円
+   5777.3s  IN_PROGRESS  {'iteration': 1108, 'total': 2000, 'reward': 1.23, 'length': 600}  約164.6円
+   5792.3s  IN_PROGRESS  {'iteration': 1113, 'total': 2000, 'reward': 1.87, 'length': 600}  約165.1円
+   5807.3s  IN_PROGRESS  {'iteration': 1115, 'total': 2000, 'reward': -0.97, 'length': 600}  約165.5円
+   5822.3s  IN_PROGRESS  {'iteration': 1117, 'total': 2000, 'reward': -0.15, 'length': 600}  約165.9円
+   5837.3s  IN_PROGRESS  {'iteration': 1120, 'total': 2000, 'reward': 1.25, 'length': 600}  約166.3円
+   5852.3s  IN_PROGRESS  {'iteration': 1122, 'total': 2000, 'reward': 0.88, 'length': 600}  約166.8円
+   5867.3s  IN_PROGRESS  {'iteration': 1127, 'total': 2000, 'reward': -1.5, 'length': 600}  約167.2円
+   5882.3s  IN_PROGRESS  {'iteration': 1129, 'total': 2000, 'reward': 2.28, 'length': 600}  約167.6円
+   5897.3s  CANCELLED  {'iteration': 1131, 'total': 2000, 'reward': -0.34, 'length': 600}  約167.71円
+待ち+起動 1.7s / 実行 5884.6s / 約167.71円
+失敗: CANCELLED
