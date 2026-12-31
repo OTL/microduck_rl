@@ -51,6 +51,25 @@ follow = env.reward_manager.get_term_cfg("follow_lin").func
 follow.v[j] = torch.tensor([float(t.asked[j, 0]), 0.0, 0.0])  # and walks on as fast as it was asked to
 out["dodge"] = [float(follow(env, axis="lin")[j]), float(t.vel_command_b[j, 2])]
 out["held"] = [kind[i] for i in range(16) if not bool(t.held[i]) and not bool(t.is_standing_env[i])]
+# hard landings: 24 ms of 3 g pushing back, then 96 ms of 0.5 g pushing forward; 1 g upward on average
+act, data = env.action_manager.get_term("joint_pos"), env.scene["robot"].data
+env.scene["robot"].write_root_link_velocity_to_sim(torch.zeros(16, 6))
+env.sim.forward()
+out["tilt"] = []
+for every in (True, False):
+    act.cfg.gravity_every_reading = every
+    act._mahony_kp[:], act._fresh[:] = 0.5, False
+    act._up[:] = -data.projected_gravity_b
+    x = torch.tensor([[1.0, 0.0, 0.0]] * 16)
+    n = int(1.2 / env.physics_dt)
+    k = int(0.12 / env.physics_dt)
+    for i in range(n):
+        hit = i % k < k // 5
+        up, ahead = (2.0 * 9.81, -8.0) if hit else (-0.5 * 9.81, 2.0)
+        a = ahead * x + torch.tensor([0.0, 0.0, up])
+        act._v_prev = data.root_link_lin_vel_w - a * env.physics_dt
+        act._filter_gravity()
+    out["tilt"].append(float((act._up + data.projected_gravity_b).norm(dim=1).median()))
 print("OUT" + json.dumps(out))
 """
 
@@ -94,6 +113,8 @@ def test_task():
     # turning away in front of a step and walking along it pays nothing and asks for the way back
     assert got["dodge"][0] < 0.01 and got["dodge"][1] == 0.5
     assert all(not k.startswith(("up", "down")) for k in got["held"])
+    # the controller's gravity filter with every reading stays level over hard landings, the old one does not
+    assert got["tilt"][0] < 0.03 and got["tilt"][1] > 0.08, got["tilt"]
 
 
 def test_yatai_video_shows_stairs():

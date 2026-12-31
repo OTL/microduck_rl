@@ -72,6 +72,11 @@ QUIET_SHARE = 0.33
 # 3 in the quiet task. Standing in front of the stairs never falls: with 3 it got 10.1 points a step and walking
 # 12.5 (scripts/reward_breakdown.py)
 FOLLOW_WEIGHT = 4.5
+# The controller's tilt was up to 13 deg off on stairs (hard landings; robo L256): it now counts every accelerometer
+# reading while walking, with robot.toml [imu] walk_kp = 0.5. The same filter here.
+GRAVITY_KP, GRAVITY_KP_PLAY = (0.3, 0.7), (0.5, 0.5)
+# Each run starts its robots on rows 0 .. this one (the rows reached are not in the checkpoint): 2 .. 10 cm steps
+START_LEVEL = 4
 AXIS = dict(
     rel_axis_forward=0.45,
     rel_axis_backward=0.05,
@@ -132,6 +137,7 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     old = cfg.scene.terrain.terrain_generator
     terrain = cfg.scene.terrain.terrain_generator = stairs_terrains_cfg(old.size[0], old.num_rows)
     terrain.difficulty_range = old.difficulty_range
+    cfg.scene.terrain.max_init_terrain_level = START_LEVEL
     if play:
         step = dict(
             proportion=1.0,
@@ -195,6 +201,9 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     cfg.observations["critic"].terms["floor_map"] = ObservationTermCfg(
         func=fm.true_floor_map, params={"sensor_name": "floor_map"}
     )
+
+    act = cfg.actions["joint_pos"]
+    act.gravity_every_reading, act.gravity_filter_kp = True, GRAVITY_KP_PLAY if play else GRAVITY_KP
 
     # --- rewards
     r = cfg.rewards

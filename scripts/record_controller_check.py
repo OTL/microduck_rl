@@ -55,7 +55,8 @@ def main() -> None:
     cfg = load_env_cfg(a.task, play=base != S.GETUP_REAL_TASK_ID)
     if base == S.GETUP_REAL_TASK_ID:  # play starts on one side only: take its noise off here
         cfg.observations["actor"].enable_corruption = False
-        cfg.actions["joint_pos"].gravity_filter_kp = (1.0, 1.0)  # robot.toml mahony_kp
+        if not getattr(cfg.actions["joint_pos"], "gravity_every_reading", False):  # (that one has walk_kp already)
+            cfg.actions["joint_pos"].gravity_filter_kp = (1.0, 1.0)  # robot.toml mahony_kp
         for t in cfg.observations["actor"].terms.values():
             t.delay_min_lag = t.delay_max_lag = 0
             if "max_angle_deg" in t.params:

@@ -10422,7 +10422,10 @@ class QddRealJointPositionAction(BusTrackingJointPositionAction):
         self._v_prev = v.clone()
         a = quat_apply_inverse(data.root_link_quat_w, acc_w)
         n = torch.linalg.norm(a, dim=1, keepdim=True)
-        near_g = (n > 0.5 * 9.81) & (n < 1.5 * 9.81)
+        if getattr(self.cfg, "gravity_every_reading", False):  # robot.toml [imu] walk_kp (robo L256)
+            near_g, n = torch.ones_like(n, dtype=torch.bool), torch.full_like(n, 9.81)
+        else:
+            near_g = (n > 0.5 * 9.81) & (n < 1.5 * 9.81)
         e = torch.linalg.cross(a / n.clamp(min=1e-3), self._up)
         w = data.root_link_ang_vel_b + torch.where(near_g, self._mahony_kp * e, torch.zeros_like(e))
         up = self._up + torch.linalg.cross(self._up, w) * dt
@@ -10477,6 +10480,7 @@ class QddRealJointPositionAction(BusTrackingJointPositionAction):
 @_dataclass(kw_only=True)
 class QddRealJointPositionActionCfg(_JointPositionActionCfgBase):
     gravity_filter_kp: tuple[float, float] | None = None  # 1/s, per env: the controller's Mahony kp
+    gravity_every_reading: bool = False  # not only the accelerations near 1 g
 
     def build(self, env: ManagerBasedRlEnv) -> QddRealJointPositionAction:
         return QddRealJointPositionAction(self, env)
