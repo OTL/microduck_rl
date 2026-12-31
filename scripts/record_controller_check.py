@@ -21,11 +21,13 @@ from mjlab.envs import ManagerBasedRlEnv
 from mjlab.tasks.registry import load_env_cfg
 
 import mjlab_microduck.tasks  # noqa: F401
+from mjlab_microduck.robot.qdd_v2 import TASK_SUFFIX
 from mjlab_microduck.tasks import qdd_biped_real as R
 from mjlab_microduck.tasks import qdd_biped_real_skills as S
 
 
 def policy_io(task: str) -> dict:
+    task = task.removesuffix(TASK_SUFFIX)
     if task == S.GETUP_REAL_TASK_ID:
         return S.build_getup_real_policy_io()
     if task == S.JUMP_REAL_TASK_ID:
@@ -46,8 +48,9 @@ def main() -> None:
 
     torch.manual_seed(a.seed)
     np.random.seed(a.seed)
-    cfg = load_env_cfg(a.task, play=a.task != S.GETUP_REAL_TASK_ID)
-    if a.task == S.GETUP_REAL_TASK_ID:  # play starts on one side only: take its noise off here
+    base = a.task.removesuffix(TASK_SUFFIX)
+    cfg = load_env_cfg(a.task, play=base != S.GETUP_REAL_TASK_ID)
+    if base == S.GETUP_REAL_TASK_ID:  # play starts on one side only: take its noise off here
         cfg.observations["actor"].enable_corruption = False
         cfg.actions["joint_pos"].gravity_filter_kp = (1.0, 1.0)  # robot.toml mahony_kp
         for t in cfg.observations["actor"].terms.values():
@@ -104,8 +107,8 @@ def main() -> None:
         name = sess.get_inputs()[0].name
         policy = lambda x: sess.run(None, {name: x})[0]
     obs, _ = env.reset()
-    walk = a.task not in (S.GETUP_REAL_TASK_ID, S.JUMP_REAL_TASK_ID)
-    if a.task == S.GETUP_REAL_TASK_ID:
+    walk = base not in (S.GETUP_REAL_TASK_ID, S.JUMP_REAL_TASK_ID)
+    if base == S.GETUP_REAL_TASK_ID:
         ev = env.event_manager.get_term_cfg("reset_getup").func
 
         def lying() -> bool:  # a plain start on that side, not one from the middle of the motion

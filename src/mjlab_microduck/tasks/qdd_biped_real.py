@@ -43,6 +43,7 @@ from mjlab.managers import CurriculumTermCfg, EventTermCfg, ObservationTermCfg, 
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 
 from mjlab_microduck.robot import qdd_biped_constants as rc
+from mjlab_microduck.robot import qdd_v2
 from mjlab_microduck.tasks import mdp as microduck_mdp
 from mjlab_microduck.tasks import qdd_biped_arms as A
 from mjlab_microduck.tasks.qdd_biped_velocity_env_cfg import NUM_STEPS_PER_ENV
@@ -61,11 +62,11 @@ ROUGH_ITERATIONS = 3_000  # on top of the flat run
 # --- The robot (robo controller/config/robot.toml, docs/lessons.md L164 / L170 / L171) ---
 LEG_KD = 0.6  # Nm s/rad, hips and knees (kp unchanged: 30 / 40)
 ANKLE_KD = 0.2  # (kp 20)
-ARM_KP, ARM_KD = 10.0, 0.1
+ARM_KP, ARM_KD = (rc.ARM_KP, rc.ARM_KD) if qdd_v2.V2 else (10.0, 0.1)
 ARMATURE_6010 = 0.0022  # kg m^2 at the output, measured (the model has 0.00384)
 ARMATURE_3510 = 0.00036  # (0.00064)
 HIP_ROLL_OUT = 0.2793  # rad (16 deg): the hip cover meets the yaw stop pad from ~18 deg
-SHOULDER_FORWARD = -1.4  # rad: the shoulder spiral cable presses on the cover beyond -1.5
+SHOULDER_FORWARD = qdd_v2.SHOULDER_RANGE[0] if qdd_v2.V2 else -1.4  # rad: the shoulder spiral cable presses on the cover beyond -1.5
 # Nothing stops the arms at their lower limits on the robot (shoulder: a cable, elbow 0:
 # straight): under load they go on, and the controller faults 0.2 rad beyond. Tasks that lean
 # on the hands simulate them free to here.
@@ -97,6 +98,14 @@ LEG_INERTIALS = {
 }
 KNEE_MOTOR_Y = (0.038, 0.023)  # m: centre of the knee motor's shapes on the thigh, in the MJCF -> now
 HIP_PITCH_BACK = math.radians(35.0)  # rad (was 40 deg): the new thigh cover and cables (docs/leg-remake.md)
+if qdd_v2.V2:  # nothing is measured yet: v1.1's flex and delays scaled up, wide ranges
+    BUS_LIMIT_A = qdd_v2.BUS_LIMIT_A
+    FLEX_STIFFNESS_RANGE = (200.0, 1000.0)
+    # from one step less than v1.1: the light joints (hip yaw, elbow) of the controller were 3 - 6 ms ahead of the training
+    COMMAND_DELAY_STEPS = (0, 3)
+    # the driver's own delay (0.75 - 1.5 ms assumed) takes kp x delay from the damping: a quarter at the light joints
+    KD_RANGE = (0.5, 1.1)
+    IMU_FLEX_STIFFNESS_RANGE = FLEX_STIFFNESS_RANGE  # the Imu tasks are the ones that match the controller
 TORSO_COM_RANGE = {0: (-0.025, 0.025), 1: (-0.015, 0.015), 2: (-0.02, 0.03)}  # m
 
 # --- Commands ---
@@ -116,6 +125,34 @@ SWING_HEIGHT_WEIGHT = {"flat": 3.0, "rough": 4.0}
 # for walking as asked (lessons L35: a larger cost makes standing still win).
 ANKLE_STAGES_IT = ((0, 0.0), (700, 0.01), (1200, 0.03), (1800, 0.06), (4000, 0.1), (5000, 0.15))
 BUS_STAGES_IT = ((0, 0.0), (700, 0.0003), (1200, 0.0006), (1800, 0.001))
+PLAY_SPEED = 1.0
+if qdd_v2.V2:
+    FEET_SPACING = (0.10, 0.34)
+    SWING_CLEARANCE_WEIGHT = {"flat": -14.0, "rough": -21.0}
+    # the ankle motors run at a third of their rating: the same cost for 2.58 x the torque, halved
+    ANKLE_STAGES_IT = tuple((it, w / 13.0) for it, w in ANKLE_STAGES_IT)
+    BUS_STAGES_IT = tuple((it, 2.0 * w) for it, w in BUS_STAGES_IT)
+    PLAY_SPEED = 1.29
+    AXIS_SHARES |= dict(axis_forward=(0.13, 0.65), axis_backward=(0.13, 0.4), axis_lateral=(0.1, 0.26))
+# --- Running (v2.0 only, resumed from its flat walking): the same policy inputs, a faster gait clock whose
+# swing is longer than its stance, so both feet are up twice a stride (2 x 56 ms) ---
+RUN_REAL_IMU_TASK_ID = "Mjlab-Velocity-Run-QddBipedArmsRealImu"
+RUN_ITERATIONS = 1_000
+RUN_PERIOD_S = 0.56  # 28 policy steps
+RUN_SWING_FRACTION = 0.6
+# (iteration, forward speeds m/s). Run 1 (from the walking policy, 0.3-0.8, 0.4-1.1 at 300, 0.5-1.4 at 700)
+# learned a fast walk: 1.36 m/s, both feet up 0-4 % of the time. Run 2 resumes it with RUN_FLIGHT_WEIGHT.
+RUN_STAGES_IT = ((0, (0.6, 1.4)),)
+RUN_FLIGHT_WEIGHT = 10.0  # x 20 % of the stride
+RUN_SWING_HEIGHT, RUN_MIN_CLEARANCE = 0.09, 0.05  # m
+RUN_PLAY_SCHEDULE = (
+    (0.0, 0.0, 0.0, 0.0),
+    (1.0, 0.6, 0.0, 0.0),
+    (4.0, 1.0, 0.0, 0.0),
+    (9.0, 1.3, 0.0, 0.0),
+    (14.0, 1.0, 0.0, 0.3),
+    (17.0, 0.0, 0.0, 0.0),
+)
 FLAT_SCAN_NOISE_M = 0.05  # see mdp.height_scan_blurred
 MIN_FOLLOW_TO_CLIMB = 0.6
 
@@ -130,6 +167,7 @@ PLAY_SCHEDULE = (
     (16.0, 0.0, 0.0, -0.8),
     (19.0, 0.0, 0.0, 0.0),
 )
+PLAY_SCHEDULE = tuple((t, PLAY_SPEED * vx, PLAY_SPEED * vy, wz / PLAY_SPEED) for t, vx, vy, wz in PLAY_SCHEDULE)
 PLAY_PERIOD_S = 20.0
 
 
@@ -138,6 +176,13 @@ def _real_spec(inner, arm_joint_kd: float = ARM_KD, free_arms: bool = False):
     ``arm_joint_kd``: 0 for the tasks whose arm kd is in the explicit PD. ``free_arms``:
     no simulated stop at the arms' lower limits (ARM_FREE_RANGE)."""
     spec = inner()
+    if qdd_v2.V2:  # the XML is the design itself; only the arms' kd moves here
+        for n in rc.QDD_ARM_JOINT_NAMES:
+            j = spec.joint(n)
+            d = list(j.damping)
+            d[0] = rc.ARM_JOINT_DAMPING + arm_joint_kd
+            j.damping = d
+        return spec
     for side, y in (("l", 1.0), ("r", -1.0)):
         for link, (mass, com, inertia) in LEG_INERTIALS.items():
             b = spec.body(f"{side}_{link}")
@@ -175,11 +220,12 @@ def _real_spec(inner, arm_joint_kd: float = ARM_KD, free_arms: bool = False):
 def _leg_gains(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
     """The robot's kd and delays on the legs, before add_arms_to_env_cfg copies them."""
     robot = cfg.scene.entities["robot"]
-    lo, hi = (2, 2) if play else COMMAND_DELAY_STEPS
+    mid = sum(COMMAND_DELAY_STEPS) // 2
+    lo, hi = (mid, mid) if play else COMMAND_DELAY_STEPS
     acts = tuple(
         replace(
             a,
-            damping=ANKLE_KD if a.motor == rc.ANKLE_MOTOR else LEG_KD,
+            damping=a.damping if qdd_v2.V2 else ANKLE_KD if a.motor == rc.ANKLE_MOTOR else LEG_KD,
             delay_min_lag=lo,
             delay_max_lag=hi,
         )
@@ -205,7 +251,7 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, imu: bool) -> None:
     )
     if play:
         flex.update(
-            kp_range=(1.0, 1.0), stiffness_range=(150.0, 150.0), soft_factor_range=(0.5, 0.5),
+            kp_range=(1.0, 1.0), stiffness_range=(400.0, 400.0) if qdd_v2.V2 else (150.0, 150.0), soft_factor_range=(0.5, 0.5),
             backlash_rad_range=(0.002, 0.002), joint_spread=0.0,
         )
     cfg.events["randomize_flex_gains"] = EventTermCfg(
@@ -275,7 +321,50 @@ def _rewards(cfg: ManagerBasedRlEnvCfg, kind: str) -> None:
     r["gait_swing_height"].weight = SWING_HEIGHT_WEIGHT[kind]
 
 
+def _run(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
+    """Flat walking -> running (see RUN_* above)."""
+    gait, twist = cfg.commands["gait"], cfg.commands["twist"]
+    gait.period_s, gait.swing_fraction = RUN_PERIOD_S, RUN_SWING_FRACTION
+    top = RUN_STAGES_IT[-1][1]
+    if play:
+        twist.schedule = RUN_PLAY_SCHEDULE
+        twist.ranges.lin_vel_x = top
+    else:
+        twist.rel_axis_forward, twist.rel_axis_backward, twist.rel_axis_lateral, twist.rel_axis_turn = 0.7, 0, 0, 0
+        twist.axis_forward = twist.ranges.lin_vel_x = RUN_STAGES_IT[0][1]
+        cfg.curriculum["standing_envs"].params["standing_stages"] = [{"step": 0, "rel_standing_envs": 0.1}]
+        cfg.curriculum["run_speed"] = CurriculumTermCfg(
+            func=microduck_mdp.qdd_run_speed_stages, params={"stages": RUN_STAGES_IT, "every": NUM_STEPS_PER_ENV}
+        )
+    twist.ranges.lin_vel_y = (-0.1, 0.1)
+    twist.ranges.ang_vel_z = (-0.4, 0.4)
+    r = cfg.rewards
+    r["track_linear_velocity"].params["std"] = 0.45
+    r["track_linear_velocity_fine"].params["std"] = 0.2
+    r["follow_lin"].weight = 2.0 * FOLLOW_LIN_WEIGHT
+    r["gait_contact"].weight = 3.0
+    r["flight"] = RewardTermCfg(  # the flight is what makes it a run
+        func=microduck_mdp.qdd_flight_unloaded,
+        weight=RUN_FLIGHT_WEIGHT,
+        params={"sensor_name": r["gait_contact"].params["sensor_name"], "command_name": "gait"},
+    )
+    r["gait_swing_height"].params["swing_height"] = RUN_SWING_HEIGHT
+    r["swing_clearance"].params["min_height"] = RUN_MIN_CLEARANCE
+    r["foot_swing_height"].params["target_height"] = RUN_SWING_HEIGHT
+    # a run lands harder, swings the legs wider and faster than a walk
+    for key, k in (("touchdown_velocity", 0.3), ("soft_landing", 0.3), ("angular_momentum", 0.3), ("body_ang_vel", 0.5)):
+        r[key].weight *= k
+    for key in ("std_walking", "std_running"):
+        std = r["pose"].params[key]
+        r["pose"].params[key] = {**std, r".*hip_pitch.*": 0.7, r".*knee.*": 0.7, r".*ankle.*": 0.5}
+    r["arm_swing"].params["v_full"] = 1.0
+
+
 def _make(kind: str, play: bool, imu: bool = False) -> ManagerBasedRlEnvCfg:
+    if kind == "run":
+        cfg = _make("flat", play, imu)
+        _run(cfg, play)
+        return cfg
     from mjlab_microduck.tasks import qdd_biped_rough_env_cfg as rough
     from mjlab_microduck.tasks.qdd_biped_velocity_env_cfg import make_qdd_biped_velocity_env_cfg
 
@@ -345,6 +434,10 @@ def make_qdd_biped_rough_real_imu_env_cfg(play: bool = False) -> ManagerBasedRlE
     return _make("rough", play, imu=True)
 
 
+def make_qdd_biped_run_real_imu_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    return _make("run", play, imu=True)
+
+
 def build_real_policy_io(task: str) -> dict:
     """The arms walking contract with the gains and joint ranges trained here."""
     return set_real_actuators(A.build_walking_arms_policy_io(task))
@@ -353,6 +446,13 @@ def build_real_policy_io(task: str) -> dict:
 def set_real_actuators(io: dict) -> dict:
     """Write the gains and joint ranges of the assembled robot into a policy_io (returned)."""
     acts = io["actuators"]
+    if qdd_v2.V2:
+        if io.get("task", "").startswith(RUN_REAL_IMU_TASK_ID):
+            io["gait_clock"].update(period_s=RUN_PERIOD_S, swing_fraction=RUN_SWING_FRACTION)
+            io["commands"].update(
+                lin_vel_x_range=[0.0, RUN_STAGES_IT[-1][1][1]], lin_vel_y_range=[-0.1, 0.1], ang_vel_z_range=[-0.4, 0.4]
+            )
+        return io
     kd = {n: LEG_KD for n in rc.QDD_JOINT_NAMES}
     kd.update({n: ANKLE_KD for n in rc.QDD_JOINT_NAMES if n.endswith("ankle_pitch")})
     kd.update({n: ARM_KD for n in rc.QDD_ARM_JOINT_NAMES})

@@ -15,9 +15,13 @@ import numpy as np
 import mjlab.terrains as terrain_gen
 from mjlab.terrains.terrain_generator import SubTerrainCfg, TerrainGeneratorCfg, TerrainGeometry, TerrainOutput
 
+from mjlab_microduck.robot import qdd_v2
+
 STEP_HEIGHT_MAX = 0.05  # m, stairs up and down (as before)
 GRID_MAX = 0.03  # m, 35 cm paving (as before)
 BOARD_MAX = 0.03  # m, scattered boards, mats, door sills
+if qdd_v2.V2:  # longer legs
+    STEP_HEIGHT_MAX, GRID_MAX, BOARD_MAX = 0.075, 0.045, 0.045
 RAMP_MAX_DEG = 10.0
 RAMP_RUN = 0.6  # m along x per ramp: at most 11 cm high, so walking off the side is a small step
 

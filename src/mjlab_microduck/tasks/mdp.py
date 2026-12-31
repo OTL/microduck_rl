@@ -7711,6 +7711,10 @@ _QDD_KNEE_JOINTS = ("l_knee", "r_knee")
 
 def qdd_knee_max(hip_pitch: torch.Tensor) -> torch.Tensor:
     """Vectorised robot/model.py knee_max: hip pitch [rad] -> knee upper limit [rad]."""
+    from mjlab_microduck.robot import qdd_v2
+
+    if qdd_v2.V2:  # mochi v2.0: nothing is behind the hip
+        return torch.full_like(hip_pitch, math.radians(qdd_v2.KNEE_MAX_DEG))
     hp_deg = torch.rad2deg(hip_pitch)
     k = torch.full_like(hp_deg, QDD_KNEE_MAX_FLOOR_DEG)
     for thr, kmax in QDD_KNEE_MAX_STEPS_DEG:
@@ -7882,6 +7886,23 @@ def gait_contact_schedule(
         settling = (~active) & (_qdd_gait(env, command_name).stand_time < settle_s)
         match = torch.where(settling.unsqueeze(1), torch.ones_like(match), match)
     return match.mean(dim=1)
+
+
+def qdd_flight_unloaded(env: ManagerBasedRlEnv, sensor_name: str, command_name: str = "gait") -> torch.Tensor:
+    """REWARD in [0, 1]: while the clock has BOTH legs in swing, the share of the body weight that
+    the feet do not carry (1 = flight). 0 at any other time. ``gait_contact_schedule`` alone pays a
+    fast walk 90 % of its maximum, and three runs of 500 iterations never left the ground (v2.0,
+    2026-12-30); the force gives a slope towards the flight before the first one happens."""
+    from mjlab.sensor import ContactSensor
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    assert sensor.data.force is not None
+    swing, _, _ = qdd_gait_schedule(env, command_name)
+    if not hasattr(env, "_qdd_weight_n"):
+        ids = env.scene["robot"].indexing.body_ids
+        env._qdd_weight_n = env.sim.model.body_mass[:, ids].sum(dim=1) * 9.81
+    load = torch.linalg.vector_norm(sensor.data.force, dim=-1).sum(dim=1) / env._qdd_weight_n
+    return swing.all(dim=1).float() * (1.0 - torch.clamp(torch.nan_to_num(load, nan=1.0), 0.0, 1.0))
 
 
 def qdd_sole_height(
@@ -9708,8 +9729,16 @@ def qdd_bus_current(env: ManagerBasedRlEnv, asset: Entity, v_bus: float = 22.0) 
     the fallback."""
     from mjlab_microduck.actuator.qdd_motor import KT_6010, R_PH_6010, QddMotorActuator
 
+    from mjlab_microduck.robot import qdd_v2
     from mjlab_microduck.robot.qdd_biped_constants import ANKLE_6010
 
+    if qdd_v2.V2:
+        from mjlab_microduck.actuator.qdd_motor import _bus_power_terms
+
+        tau = asset.data.qfrc_actuator
+        none = torch.zeros(tau.shape[1], dtype=torch.bool, device=tau.device)
+        a, bq, _, v = _bus_power_terms(asset, tau, asset.data.joint_vel, none)
+        return torch.nan_to_num((a + bq) / v)
     small = ("shoulder_pitch", "elbow") if ANKLE_6010 else ("ankle_pitch", "shoulder_pitch", "elbow")
     cache = env.__dict__.setdefault("_qdd_ankle_mask", {})
     if id(asset) not in cache:
@@ -10614,6 +10643,25 @@ class DirectionalVelocityCommandCfg(VelocityCommandCommandOnlyCfg):
 
     def build(self, env: ManagerBasedRlEnv) -> DirectionalVelocityCommand:
         return DirectionalVelocityCommand(self, env)
+
+
+def qdd_run_speed_stages(
+    env: ManagerBasedRlEnv, env_ids: torch.Tensor, stages: tuple, every: int, command_name: str = "twist"
+) -> torch.Tensor:
+    """CURRICULUM: forward speeds (lo, hi) by iterations since this training began (a resumed
+    checkpoint restores common_step_counter, which would jump to the last stage)."""
+    del env_ids
+    if not hasattr(env, "_qdd_run_start"):
+        env._qdd_run_start = env.common_step_counter
+    it = (env.common_step_counter - env._qdd_run_start) / every
+    if it > 1.0 and env.common_step_counter - getattr(env, "_qdd_run_last", 0) > 10 * every:
+        env._qdd_run_start, it = env.common_step_counter, 0.0  # the counter was just restored
+    env._qdd_run_last = env.common_step_counter
+    cfg = env.command_manager.get_term(command_name).cfg
+    for at, rng in stages:
+        if it >= at:
+            cfg.axis_forward = cfg.ranges.lin_vel_x = rng
+    return torch.tensor(cfg.ranges.lin_vel_x[1])
 
 
 class qdd_command_follow:

@@ -1,0 +1,99 @@
+{
+  "schema_version": 2,
+  "name": "hop_v2",
+  "description": "v2.0 の両足ジャンプ: 膝 99.7 度までしゃがみ、重心を約 6 cm、足裏を約 11 cm 上げる。元の動きは scripts/qdd_v2_jump_search.py。方策はその補正だけを学ぶ。",
+  "duration_s": 2.9,
+  "settle_s": 2.0,
+  "interpolation": "pchip",
+  "policy_rate_hz": 100,
+  "support": "both_feet",
+  "reference_table": "hop_v2_ref.json",
+  "contact": [
+    {
+      "t": 0.0,
+      "feet": "both"
+    },
+    {
+      "t": 1.526,
+      "feet": "none"
+    },
+    {
+      "t": 1.744,
+      "feet": "both"
+    }
+  ],
+  "flight": {
+    "com_rise_m": 0.06,
+    "max_takeoff_speed_mps": 1.2,
+    "max_landing_load_mg": 4.0,
+    "toe_first": false
+  },
+  "keyframes": [
+    {
+      "t": 0.0,
+      "note": "standing"
+    },
+    {
+      "t": 1.2,
+      "joints_deg": {
+        "hip_pitch": -89.5,
+        "knee": 103.4,
+        "ankle_pitch": -36.0
+      }
+    },
+    {
+      "t": 1.4,
+      "joints_deg": {
+        "hip_pitch": -89.9,
+        "knee": 102.6,
+        "ankle_pitch": -37.8
+      }
+    },
+    {
+      "t": 1.526,
+      "joints_deg": {
+        "hip_pitch": -40.1,
+        "knee": 50.9,
+        "ankle_pitch": -16.0
+      }
+    },
+    {
+      "t": 1.635,
+      "joints_deg": {
+        "hip_pitch": -36.8,
+        "knee": 74.7,
+        "ankle_pitch": -36.6
+      }
+    },
+    {
+      "t": 1.744,
+      "joints_deg": {
+        "hip_pitch": -23.6,
+        "knee": 60.2,
+        "ankle_pitch": -16.2
+      }
+    },
+    {
+      "t": 1.994,
+      "joints_deg": {
+        "hip_pitch": -28.6,
+        "knee": 84.1,
+        "ankle_pitch": -41.3
+      }
+    },
+    {
+      "t": 2.9,
+      "note": "standing again"
+    }
+  ],
+  "reward_weights": {
+    "joint_tracking": 2.0,
+    "torso_orientation": 1.5,
+    "feet_contact": 2.0,
+    "flight_height": 0.5,
+    "landing_load": 1.0,
+    "foot_clearance": 4.0,
+    "joint_torques": 5e-05,
+    "joint_power": 0.0005
+  }
+}

@@ -87,6 +87,8 @@ from pathlib import Path
 
 import numpy as np
 
+from mjlab_microduck.robot import qdd_v2
+
 SKILL_SCHEMA_VERSION = 2  # newest; 1 is still accepted (no flight, 50 Hz)
 SUPPORTED_SCHEMA_VERSIONS = (1, 2)
 SKILLS_DIR = Path(__file__).resolve().parents[1] / "robot" / "qdd_biped" / "skills"
@@ -153,6 +155,15 @@ TABLE_RESIDUAL_RANGE = (0.1, 1.0)
 TABLE_END_TOL = 1e-3  # rad / rad/s / N m at the first and last row
 TABLE_JOINT_RESIDUAL_RANGE = (0.1, 1.0)  # optional per-joint factor (residual_scale_joints)
 TABLE_FOOT_CLEAR_RANGE_M = (0.0, 0.12)  # optional planned foot clearance (foot_clear_m)
+
+if qdd_v2.V2:  # mochi v2.0: lengths x1.665, times x1.29, 176 x 76 mm soles, hips 0.156 m apart
+    TORSO_HEIGHT_MIN_M = 0.30
+    FAST_TORSO_RATE_RAD_S = 8.0
+    FEET_SPACING_RANGE_M = (0.10, 0.35)
+    FOOT_HALF_LENGTH_M, FOOT_HALF_WIDTH_M = 0.088, 0.038
+    FAST_PRE_S, LANDING_WINDOW_S = 0.22, 0.32
+    COM_RISE_RANGE_M, TAKEOFF_SPEED_RANGE_MPS = (0.005, 0.1), (0.3, 1.4)
+    TABLE_FOOT_CLEAR_RANGE_M = (0.0, 0.2)
 
 # Reward weights a spec may set: name -> (min, max, default). Penalties are given
 # as magnitudes (the task applies them with a negative sign). Balance / contact /
@@ -1030,6 +1041,8 @@ def _validate_table(name, duration, settle, dt_policy: float, flights, errors: l
     from mjlab_microduck.robot.qdd_biped_constants import ANKLE_PEAK, GIM6010_PEAK
 
     peak = np.array([ANKLE_PEAK if n_.endswith("ankle_pitch") else GIM6010_PEAK for n_ in names])
+    if qdd_v2.V2:
+        peak = np.array([qdd_v2.joint(n_)[4] for n_ in names])
     over = np.abs(arrs["tau_ff"]) / (TABLE_TAU_FRACTION * peak)
     if over.max() > 1.0 + 1e-9:
         k, j = np.unravel_index(np.argmax(over), over.shape)

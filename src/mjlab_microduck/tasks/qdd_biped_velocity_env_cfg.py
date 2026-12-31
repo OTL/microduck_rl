@@ -149,6 +149,34 @@ FOOT_TARGET_HEIGHT = GAIT_SWING_HEIGHT  # mjlab foot_swing_height (peak at landi
 FEET_LATERAL_SPACING = (0.08, 0.20)  # m, l-r sole offset in the heading frame (hips 0.13 apart)
 SYMMETRY_MIRROR_LOSS = True
 
+# mochi v2.0 (robot/qdd_v2.py): lengths x1.665, times and speeds x1.29, torques x2.58
+TORSO_LOW_M = 0.20
+JOINT_TORQUES_WEIGHT = -2.0e-4
+ANGULAR_MOMENTUM_WEIGHT = -0.02
+FOOT_SCAN_RADIUS_M = 0.06
+SOFT_LANDING_SCALE = 1.0
+from mjlab_microduck.robot import qdd_v2  # noqa: E402
+
+if qdd_v2.V2:
+    LIN_VEL_X_RANGE, LIN_VEL_Y_RANGE = (-0.4, 0.65), (-0.26, 0.26)
+    ANG_VEL_Z_RANGE = (-0.8, 0.8)
+    LIN_VEL_STD, LIN_VEL_FINE_STD = 0.32, 0.13
+    GAIT_PERIOD_S = 0.82  # 41 policy steps
+    GAIT_SWING_HEIGHT, GAIT_HEIGHT_STD, GAIT_MIN_CLEARANCE = 0.07, 0.045, 0.05
+    GAIT_MIN_CLEARANCE_WEIGHT = -7.0
+    GAIT_STOP_SETTLE_S = 0.8
+    FOOT_TARGET_HEIGHT = GAIT_SWING_HEIGHT
+    STAND_OFFSET_STD = 0.033
+    FEET_LATERAL_SPACING = (0.10, 0.30)  # hips 0.156 apart, soles 0.076 wide
+    VELOCITY_PUSH_RANGE = (-0.39, 0.39)
+    COM_RANDOMIZATION_RANGE = {0: (-0.03, 0.03), 1: (-0.02, 0.02), 2: (-0.03, 0.03)}
+    ARMATURE_RANDOMIZATION_RANGE = qdd_v2.ARMATURE_RANGE
+    TORSO_LOW_M = 0.33
+    JOINT_TORQUES_WEIGHT = -2.0e-4 / qdd_v2.TORQUE**2
+    ANGULAR_MOMENTUM_WEIGHT = -0.02 / 3.3
+    FOOT_SCAN_RADIUS_M = 0.075
+    SOFT_LANDING_SCALE = 1.0 / 1.55
+
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp import dr
 from mjlab.envs.mdp.actions import JointPositionActionCfg
@@ -222,7 +250,7 @@ def make_qdd_biped_velocity_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     foot_height_scan_cfg = TerrainHeightSensorCfg(
         name="foot_height_scan",
         frame=tuple(ObjRef(type="site", name=s, entity="robot") for s in FOOT_SITES),
-        pattern=RingPatternCfg.single_ring(radius=0.06, num_samples=4),
+        pattern=RingPatternCfg.single_ring(radius=FOOT_SCAN_RADIUS_M, num_samples=4),
         ray_alignment="yaw",
         max_distance=1.0,
         exclude_parent_body=True,
@@ -307,7 +335,7 @@ def make_qdd_biped_velocity_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
     cfg.rewards["body_ang_vel"].params["asset_cfg"].body_names = (TORSO_BODY,)
     cfg.rewards["body_ang_vel"].weight = -0.05
-    cfg.rewards["angular_momentum"].weight = -0.02
+    cfg.rewards["angular_momentum"].weight = ANGULAR_MOMENTUM_WEIGHT
 
     # --- Gait (clock-driven, human-like) ---
     # The clock replaces the free-form air_time / velocity-weighted clearance
@@ -367,6 +395,7 @@ def make_qdd_biped_velocity_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         params={"sensor_name": feet_ground_cfg.name, "asset_cfg": deepcopy(feet)},
     )
     cfg.rewards["soft_landing"].params["command_threshold"] = -1.0  # always on
+    cfg.rewards["soft_landing"].weight *= SOFT_LANDING_SCALE
     cfg.rewards["feet_spacing"] = RewardTermCfg(
         func=microduck_mdp.feet_lateral_spacing,
         weight=-10.0,  # 2 cm outside the band -> 0.2/step
@@ -385,7 +414,7 @@ def make_qdd_biped_velocity_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     cfg.rewards["action_rate_l2"].weight = -0.05  # ramped by curriculum below
 
     # Torques: 10 joints at ~3 Nm rms -> ~90 Nm^2 -> -0.018/step.
-    cfg.rewards["joint_torques"] = RewardTermCfg(func=mdp.joint_torques_l2, weight=-2.0e-4)
+    cfg.rewards["joint_torques"] = RewardTermCfg(func=mdp.joint_torques_l2, weight=JOINT_TORQUES_WEIGHT)
 
     cfg.rewards["self_collisions"] = RewardTermCfg(
         func=mdp.self_collision_cost,
@@ -405,7 +434,7 @@ def make_qdd_biped_velocity_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     cfg.terminations["fell_over"].params["limit_angle"] = math.radians(60.0)
     cfg.terminations["torso_low"] = TerminationTermCfg(
         func=mdp.root_height_below_minimum,
-        params={"minimum_height": 0.20},  # standing 0.354, full 120 deg crouch ~0.24
+        params={"minimum_height": TORSO_LOW_M},  # standing 0.354, full 120 deg crouch ~0.24
 
     )
     cfg.terminations["body_ground_contact"] = TerminationTermCfg(
@@ -770,12 +799,7 @@ def build_policy_io() -> dict:
     default_q = per_joint(rc.DEFAULT_JOINT_POS)
     kp, kd, effort = [], [], []
     for name in QDD_JOINT_NAMES:
-        if name.endswith(("hip_yaw", "hip_roll")):
-            a = rc.QDD_ACTUATOR_HIP_YAW_ROLL
-        elif name.endswith(("hip_pitch", "knee")):
-            a = rc.QDD_ACTUATOR_HIP_PITCH_KNEE
-        else:
-            a = rc.QDD_ACTUATOR_ANKLE
+        a = rc.leg_actuator(name)
         kp.append(float(a.stiffness))
         kd.append(float(a.damping))
         effort.append(float(a.effort_limit))
@@ -820,7 +844,7 @@ def build_policy_io() -> dict:
             "kd_nm_s_per_rad": kd,
             "effort_limit_nm": effort,
             "joint_pos_limits_rad": joint_limits,
-            "knee_max_note": "pose-dependent knee limit knee_max(hip_pitch) from robot/model.py "
+            "knee_max_note": "none: the static range" if qdd_v2.V2 else "pose-dependent knee limit knee_max(hip_pitch) from robot/model.py "
             "(80/90/100/110/120 deg for hip_pitch > 0/-15/-30/-45/else deg) must be enforced "
             "by the safety layer",
         },

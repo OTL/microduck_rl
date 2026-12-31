@@ -38,6 +38,7 @@ from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 
 from mjlab_microduck.robot import qdd_biped_constants as rc
+from mjlab_microduck.robot import qdd_v2
 
 # Task ids
 VELOCITY_ARMS_TASK_ID = "Mjlab-Velocity-Flat-QddBipedArms"
@@ -79,6 +80,8 @@ ARM_SWING_V_FULL = 0.5  # m/s, the top of the forward command range
 ARM_SWING_ELBOW_AMP = 0.2  # rad more elbow bend while the arm is forward
 ARM_SWING_STD = 0.25  # rad
 ARM_SWING_WEIGHT = 1.0
+if qdd_v2.V2:
+    ARM_SWING_V_FULL = 0.65
 ARM_WALK_HOME = {r".*_shoulder_pitch": ARM_WALK_SHOULDER0, r".*_elbow": ARM_WALK_ELBOW0}
 
 
@@ -207,7 +210,7 @@ def add_arms_to_env_cfg(
 # and the knee's pose kernel while walking is tighter. Torso height in that pose:
 # WALK_BASE_Z (MuJoCo, soles on the floor; 45 deg: rc.STAND_BASE_Z 0.3542).
 WALK_KNEE = 0.4  # rad (23 deg)
-WALK_BASE_Z = 0.3688
+WALK_BASE_Z = qdd_v2.stand_z(WALK_KNEE) if qdd_v2.V2 else 0.3688
 WALK_LEG_HOME = {r".*_hip_pitch": -WALK_KNEE / 2, r".*_knee": WALK_KNEE, r".*_ankle_pitch": -WALK_KNEE / 2}
 WALK_KNEE_STD_WALKING = 0.25  # rad (the leg-only walking task: 0.4)
 
@@ -305,6 +308,8 @@ def _add_ankle_torque_cost(cfg: ManagerBasedRlEnvCfg, stages_it=ANKLE_TORQUE_WEI
 # paying while the peaks come down.
 WALK_BUS_THRESHOLD_A = 25.0
 WALK_BUS_CAP_A = 30.0
+if qdd_v2.V2:  # 12 cells: the same power is about half the current
+    WALK_BUS_THRESHOLD_A, WALK_BUS_CAP_A = 16.0, 20.0
 # arms12_flat (3000 iterations, final weight 0.001) came down to 32 A median / 42 A worst env
 # (2 of 16 envs above 35 A). The stage at 3000 raises the weight for a resumed run.
 WALK_BUS_WEIGHT_STAGES_IT = ((0, 0.0), (500, 0.0003), (1000, 0.0006), (1500, 0.001), (3000, 0.003))  # (iteration, weight)
@@ -318,7 +323,7 @@ ROUGH_BUS_WEIGHT_STAGES_IT = WALK_BUS_WEIGHT_STAGES_IT[:-1] + ((4000, 0.0015),) 
 # ground at 0.3 m/s, mostly short spikes when a foot catches an edge. From 4000 iterations (a
 # resumed arms14_rough) the cost only counts the part above ROUGH_BUS_THRESHOLD_A, the limit
 # itself, so the ordinary gait is free and only the spikes pay (cap 30 A over: at most -1.35).
-ROUGH_BUS_THRESHOLD_A = 35.0
+ROUGH_BUS_THRESHOLD_A = 22.0 if qdd_v2.V2 else 35.0
 ROUGH_BUS_THRESHOLD_FROM_IT = 4000
 # The bounded cost above did not remove the peaks (arms15 / ad_compare rough: 5 ms average
 # over 35 A in ~60% of upright runs, the excess is clipped at WALK_BUS_CAP_A, so a 100 A spike
@@ -526,6 +531,13 @@ JUMP_ARM_SWING_KEYS = {
     ),
     r".*_elbow": ((0.0, ARM_WALK_ELBOW0), (2.6, ARM_WALK_ELBOW0)),
 }
+_V2_JUMP_ARMS = qdd_v2.DIR / "skills" / "hop_v2_arms.json"
+if qdd_v2.V2 and _V2_JUMP_ARMS.exists():  # the swing found with the jump (scripts/qdd_v2_jump_search.py)
+    _add = json.loads(_V2_JUMP_ARMS.read_text())["shoulder_add"]
+    JUMP_ARM_SWING_KEYS = {
+        r".*_shoulder_pitch": tuple((t, ARM_WALK_SHOULDER0 + v) for t, v in _add),
+        r".*_elbow": ((0.0, ARM_WALK_ELBOW0), (_add[-1][0], ARM_WALK_ELBOW0)),
+    }
 JUMP_ARM_SWING_STD = 0.5  # rad: a guide, the policy may change the swing
 JUMP_ARM_SWING_WEIGHT = 1.0
 

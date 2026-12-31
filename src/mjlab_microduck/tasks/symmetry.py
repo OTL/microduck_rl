@@ -45,6 +45,8 @@ import torch
 from tensordict import TensorDict
 from mjlab.rl import RslRlPpoAlgorithmCfg
 
+from mjlab_microduck.robot import qdd_v2
+
 
 @dataclass
 class PpoWithSymmetryCfg(RslRlPpoAlgorithmCfg):
@@ -181,6 +183,8 @@ def microduck_vel_symmetry(
 # Gait phase: phi -> phi + 0.5 swaps the legs' schedule -> (sin, cos) negate.
 QDD_JOINT_PERM: list[int] = [5, 6, 7, 8, 9, 0, 1, 2, 3, 4]
 QDD_JOINT_SIGN: list[float] = [-1.0, -1.0, 1.0, 1.0, 1.0] * 2
+if qdd_v2.V2:  # hip order pitch, roll, yaw
+    QDD_JOINT_SIGN = [1.0, -1.0, -1.0, 1.0, 1.0] * 2
 QDD_OBS_PERM: list[int] = (
     [0, 1, 2]
     + [3, 4, 5]

@@ -58,6 +58,21 @@ JUMP_ENTRY_FADE_S = 0.4  # robot.toml [skills] entry_fade_s
 # robot really stands)
 JUMP_START_OFFSET = {r".*_hip_pitch": 0.1927, r".*_knee": -0.3854, r".*_ankle_pitch": 0.1927}  # rad
 JUMP_ACTION_RATE_SCALE = 2.0
+JUMP_FLEX_V2 = (150.0, 600.0)  # Nm/rad
+JUMP_PUSH_INTERVAL_S = (1.9, 3.5)
+# v2.0's first get-up run (1,200 iterations) stayed at the push-off with the arms: the EduLite 05 at the shoulders
+# are at their 6 Nm there, and with an empty battery (38 V) and 0.8 of the maker's curve nothing found gets up.
+# So the get-up is for a battery at least half full; the controller has to check that before it starts one.
+GETUP_V_RANGE_V2 = (42.0, 49.0)
+GETUP_STRENGTH_V2 = (0.88, 1.05)
+# Runs 1 and 2 (noise 0.3 growing to 0.6 - 0.9, reverse curriculum) got worse than their own reference: replayed alone
+# it stands 6 / 20 falls and 16 / 20 of the starts along it, model_1000 of run 2 stood 0 and 11 with no noise, and
+# 0.15 of noise on the reference alone leaves 0 / 20. The push-off and the flip do not survive the exploration. So:
+# noise that the reference survives (0.05: 5 / 20 falls), hardly any pull to more of it, all starts from the first
+# iteration (the reference stands from them already) and a horizon that reaches from the push-off to standing (4 s).
+GETUP_INIT_STD_V2 = 0.07
+GETUP_ENTROPY_V2 = 2.0e-4
+GETUP_GAMMA_V2 = 0.997
 # The controller's lower limits of the arms: no mechanical stop there (R.ARM_FREE_RANGE), so a
 # hand that is leaned on can push the arm beyond; 0.2 rad further is a joint-limit fault.
 ARM_LOWER = {r".*_shoulder_pitch": R.SHOULDER_FORWARD, r".*_elbow": 0.0}  # rad
@@ -86,7 +101,8 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, free_arms: bool = False) 
                 arm_joint_kd = 0.0
         else:
             assert a.damping > 0  # both tasks: physics <= 2.5 ms, explicit kd on the legs
-            new["damping"] = R.ANKLE_KD if a.motor == rc.ANKLE_MOTOR else R.LEG_KD
+            if not rc.V2:  # v2.0: the gains of robot/qdd_v2.py are already in
+                new["damping"] = R.ANKLE_KD if a.motor == rc.ANKLE_MOTOR else R.LEG_KD
         acts.append(replace(a, **new))
     robot.articulation = replace(robot.articulation, actuators=tuple(acts))
     robot.spec_fn = partial(R._real_spec, robot.spec_fn, arm_joint_kd, free_arms)
@@ -102,7 +118,7 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, free_arms: bool = False) 
     )
     if play:
         flex.update(
-            kp_range=(1.0, 1.0), kd_range=(1.0, 1.0), stiffness_range=(150.0, 150.0),
+            kp_range=(1.0, 1.0), kd_range=(1.0, 1.0), stiffness_range=(400.0, 400.0) if rc.V2 else (150.0, 150.0),
             soft_factor_range=(0.5, 0.5), backlash_rad_range=(0.002, 0.002), joint_spread=0.0,
         )
     cfg.events["randomize_flex_gains"] = EventTermCfg(
@@ -172,6 +188,10 @@ def make_qdd_biped_getup_real_env_cfg(play: bool = False) -> ManagerBasedRlEnvCf
                 "from_step": ARM_LOWER_FAULT_FROM_IT * NUM_STEPS_PER_ENV,
             },
         )
+    if rc.V2:
+        for ev in cfg.events.values():
+            if "v_bus_range" in ev.params:
+                ev.params.update(v_bus_range=GETUP_V_RANGE_V2, strength_range=GETUP_STRENGTH_V2)
     cfg.episode_length_s = GETUP_EPISODE_S
     reset = cfg.events["reset_getup"].params  # (its library is inside ARM_LOWER already)
     reset["states_path"] = str(rc.QDD_GETUP_REAL_STATES_NPZ)
@@ -179,6 +199,8 @@ def make_qdd_biped_getup_real_env_cfg(play: bool = False) -> ManagerBasedRlEnvCf
     reset["frontiers"] = {"path": reset["frontiers"]["path"]}
     if "path_frontier" in cfg.curriculum:
         cfg.curriculum["path_frontier"].params["steps"] = {}
+    if rc.V2 and "path" in reset["frontiers"]:
+        reset["frontiers"] = {"path": {**reset["frontiers"]["path"], "start": 100.0}}  # s: past its end = every start
     return cfg
 
 
@@ -192,6 +214,16 @@ def make_qdd_biped_jump_real_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg
     act.entry_fade_s = JUMP_ENTRY_FADE_S
     sk = cfg.commands["skill"]
     sk.start_pose_offset = dict(JUMP_START_OFFSET)
+    if rc.V2:
+        sk.leg_segment_m = 0.5 * (rc.qdd_v2.THIGH + rc.qdd_v2.SHANK)
+        if not play:
+            # Run 1 stood after the landing here and fell 4 / 4 on the controller once the legs flexed (400 / 210
+            # Nm/rad, hips and knees; rigid legs were fine): train around those, not mostly above them
+            cfg.events["randomize_flex_gains"].params["stiffness_range"] = JUMP_FLEX_V2
+            # pushes after the landing (1.74 s) instead of 3 - 6 s, when the skill was nearly over
+            cfg.events["push_robot"].interval_range_s = JUMP_PUSH_INTERVAL_S
+        # it flew 20 cm instead of the planned 11 and landed 0.13 s late: nothing for more than the plan
+        cfg.rewards["foot_clearance"].params["cap"] = 1.0
     if play:
         (sk.start_pose_scale, sk.start_pose_noise) = ((1.0, 1.0), 0.0)
     cfg.rewards["action_rate_l2"].weight *= JUMP_ACTION_RATE_SCALE
