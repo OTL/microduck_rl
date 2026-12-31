@@ -41,7 +41,8 @@ BOARD_MAX = 0.08
 TREADS = (0.25, 0.30)
 PLATFORM, BORDER = 1.2, 0.3
 STAIR_TYPES = tuple(f"{d}_{round(100 * t)}" for d in ("down", "up") for t in TREADS)
-FORWARD_ONLY_LEVEL = 3  # stairs from this row on (about 7 cm): forward commands only
+FORWARD_ONLY_LEVEL = 0  # on stairs: forward commands only (3 in the first run, which found ways around the steps)
+HOLD_TYPES = (*STAIR_TYPES, "grid", "boards")  # forward commands keep their direction in the world here
 
 # Errors of the robot's map (assumed; the controller's own map in the robo repo's simulation is the check)
 MAP_NOISE = dict(
@@ -222,7 +223,7 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
                 w = FOLLOW_WEIGHT
             cfg.curriculum["quiet_weights"].params["weights"][name] = (w, w)
         twist = dict(vars(cfg.commands["twist"]))
-        twist.update(AXIS, forward_only_types=STAIR_TYPES, forward_only_level=FORWARD_ONLY_LEVEL)
+        twist.update(AXIS, forward_only_types=STAIR_TYPES, forward_only_level=FORWARD_ONLY_LEVEL, hold_types=HOLD_TYPES)
         cfg.commands["twist"] = microduck_mdp.StairsVelocityCommandCfg(**twist)
 
     # --- a fall: the height above the lower sole, not above z = 0 (the pits of "up" are 1.4 m deep)

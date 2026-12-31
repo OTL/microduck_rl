@@ -42,6 +42,15 @@ for _ in range(5):
         w = env.reward_manager.get_term_cfg(n).weight
         bad = float((v if w < 0 else -v).max())
         out["worst"][n] = max(out["worst"].get(n, -1e9), bad)
+t = env.command_manager.get_term("twist")
+j = [i for i in range(16) if t.held[i] and not t.is_standing_env[i] and float(t.asked[i, 1]) == 0.0][0]
+t.direction[j] = t.robot.data.heading_w[j] + 1.5708  # the robot has turned 90 deg away from the steps
+t.new[:] = False
+t._update_command()
+follow = env.reward_manager.get_term_cfg("follow_lin").func
+follow.v[j] = torch.tensor([float(t.asked[j, 0]), 0.0, 0.0])  # and walks on as fast as it was asked to
+out["dodge"] = [float(follow(env, axis="lin")[j]), float(t.vel_command_b[j, 2])]
+out["held"] = [kind[i] for i in range(16) if not bool(t.held[i]) and not bool(t.is_standing_env[i])]
 print("OUT" + json.dumps(out))
 """
 
@@ -82,6 +91,9 @@ def test_task():
     assert got["up"] and got["down"] and max(got["up"]) > 0.05 and min(got["down"]) < -0.05
     assert got["mirror"] < 1e-6
     assert all(v <= 1e-6 for v in got["worst"].values()), got["worst"]
+    # turning away in front of a step and walking along it pays nothing and asks for the way back
+    assert got["dodge"][0] < 0.01 and got["dodge"][1] == 0.5
+    assert all(not k.startswith(("up", "down")) for k in got["held"])
 
 
 def test_yatai_video_shows_stairs():

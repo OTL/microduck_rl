@@ -10792,6 +10792,9 @@ class qdd_command_follow:
         e = self.v[:, :2] if axis == "lin" else self.v[:, 2:3]
         c2 = torch.square(c).sum(dim=1)
         on = c2 > min_cmd**2
+        held = getattr(env.command_manager.get_term(command_name), "held", None)
+        if axis == "ang" and held is not None:
+            on = on & ~held  # correcting the heading pays nothing: swaying would collect it
         share = torch.where(on, (e * c).sum(dim=1) / c2.clamp(min=1e-6), torch.zeros_like(c2)).clamp(0.0, 1.0)
         self.sum += share
         self.count += on.float()
@@ -10901,12 +10904,38 @@ def qdd_torso_low_over_soles(env: ManagerBasedRlEnv, minimum: float, asset_cfg: 
 
 class StairsVelocityCommand(DirectionalVelocityCommand):
     """DirectionalVelocityCommand that only asks for forward walking (with a little turning) on the terrain
-    types ``forward_only_types`` from row ``forward_only_level`` on: the map sees the steps in front."""
+    types ``forward_only_types`` from row ``forward_only_level`` on: the map sees the steps in front.
+
+    Forward commands on ``hold_types`` have a direction in the world, as an operator who walks the robot up a
+    flight of stairs has: the asked speed is rotated into the torso frame and a yaw command brings the torso
+    back. In the torso frame alone, the first stairs run learned to turn 90 deg in front of the first step and
+    to follow its forward command along the platform, without ever climbing."""
 
     cfg: "StairsVelocityCommandCfg"
 
+    def __init__(self, cfg: "StairsVelocityCommandCfg", env: ManagerBasedRlEnv):
+        super().__init__(cfg, env)
+        n, dev = self.num_envs, self.device
+        self.held = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.new = torch.zeros(n, dtype=torch.bool, device=dev)  # direction to be taken at the next update
+        self.direction = torch.zeros(n, device=dev)
+        self.asked = torch.zeros(n, 2, device=dev)  # forward speed, turn rate
+
+    def _update_command(self) -> None:
+        super()._update_command()
+        c, heading = self.cfg, self.robot.data.heading_w
+        self.direction = torch.where(self.new, heading, self.direction + self.asked[:, 1] * self._env.step_dt)
+        self.new[:] = False
+        off = self.direction - heading
+        off = torch.atan2(torch.sin(off), torch.cos(off))
+        yaw = self.asked[:, 1] + (c.hold_gain * off).clamp(-c.hold_yaw_max, c.hold_yaw_max)
+        cmd = torch.stack((self.asked[:, 0] * torch.cos(off), self.asked[:, 0] * torch.sin(off), yaw), dim=1)
+        on = self.held & ~self.is_standing_env
+        self.vel_command_b[on] = cmd[on]
+
     def _resample_command(self, env_ids: torch.Tensor) -> None:
         super()._resample_command(env_ids)
+        self.held[env_ids] = False
         terrain, c, dev = self._env.scene.terrain, self.cfg, self.device
         if len(env_ids) == 0 or terrain is None or terrain.cfg.terrain_generator is None:
             return
@@ -10914,16 +10943,21 @@ class StairsVelocityCommand(DirectionalVelocityCommand):
         kinds = torch.tensor([n in c.forward_only_types for n in names], device=dev)
         on = kinds[terrain.terrain_types[env_ids]] & (terrain.terrain_levels[env_ids] >= c.forward_only_level)
         ids = env_ids[on & ~self.is_standing_env[env_ids]]
-        if len(ids) == 0:
-            return
-        lo, hi = c.axis_forward
-        cmd = torch.zeros(len(ids), 3, device=dev)
-        cmd[:, 0] = lo + (hi - lo) * torch.rand(len(ids), device=dev)
-        turn = (2.0 * torch.rand(len(ids), device=dev) - 1.0) * c.forward_only_turn
-        cmd[:, 2] = torch.where(torch.rand(len(ids), device=dev) < 0.5, turn, torch.zeros_like(turn))
-        self.vel_command_b[ids] = cmd
-        self.vel_command_w[ids] = cmd
-        self.is_world_env[ids] = False
+        if len(ids) > 0:
+            lo, hi = c.axis_forward
+            cmd = torch.zeros(len(ids), 3, device=dev)
+            cmd[:, 0] = lo + (hi - lo) * torch.rand(len(ids), device=dev)
+            turn = (2.0 * torch.rand(len(ids), device=dev) - 1.0) * c.forward_only_turn
+            cmd[:, 2] = torch.where(torch.rand(len(ids), device=dev) < 0.5, turn, torch.zeros_like(turn))
+            self.vel_command_b[ids] = cmd
+            self.vel_command_w[ids] = cmd
+            self.is_world_env[ids] = False
+        hold = torch.tensor([n in c.hold_types for n in names], device=dev)[terrain.terrain_types[env_ids]]
+        cmd = self.vel_command_b[env_ids]
+        hold = hold & (cmd[:, 0] > 0.0) & (cmd[:, 1] == 0.0) & (cmd[:, 2].abs() <= c.forward_only_turn)
+        self.held[env_ids], self.new[env_ids] = hold, hold
+        self.asked[env_ids] = cmd[:, [0, 2]]
+        self.is_world_env[env_ids] &= ~hold
 
 
 @_dataclass(kw_only=True)
@@ -10931,6 +10965,9 @@ class StairsVelocityCommandCfg(DirectionalVelocityCommandCfg):
     forward_only_types: tuple[str, ...] = ()
     forward_only_level: int = 0
     forward_only_turn: float = 0.25  # rad/s
+    hold_types: tuple[str, ...] = ()
+    hold_gain: float = 1.0  # rad/s of yaw command per rad off the asked direction
+    hold_yaw_max: float = 0.5  # rad/s
 
     def build(self, env: ManagerBasedRlEnv) -> StairsVelocityCommand:
         return StairsVelocityCommand(self, env)
