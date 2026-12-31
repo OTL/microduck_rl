@@ -22,6 +22,12 @@ BLUE, WHITE, DARK = "0.15 0.35 0.75 1", "0.9 0.9 0.87 1", "0.17 0.18 0.2 1"
 ARMATURE = dict(rs00=0.001, rs02=0.0042, rs06=0.012, el05=0.0007)
 ANKLE_RATIO = 1.47  # joint torque / motor torque of the ankle linkage (crank 34, lever 50 mm)
 D = np.pi / 180
+# sole outline of the foot chosen on 2026-12-31 ("B"), left foot, mm in the leg's frame (y + = outward), 13 points
+# of the CAD spline (ftb.py). The toe pad curling up is not in it. A few points only: MuJoCo then finds 4 contacts
+# that span the sole; a fine mesh gives neighbouring ones.
+FOOT = [(95, -6), (88, -34), (64, -45.5), (0, -44), (-45, -40.5), (-77, -34), (-92, -3), (-77, 28), (-45, 34.5)]
+FOOT += [(0, 38.5), (62, 40), (80, 30), (93, 7)]
+FOOT_H = 22.0
 
 
 def f(*v):
@@ -65,6 +71,12 @@ def box(lo, hi, s=1, rgba=WHITE, name=None):
     return f'<geom {n} type="box" pos="{f(c)}" size="{f(h)}" rgba="{rgba}"/>'
 
 
+def foot_mesh(sd):
+    s = 1 if sd == "l" else -1
+    v = [(x / 1000, s * y / 1000, (SOLE - AZ + z) / 1000) for x, y in FOOT for z in (0, FOOT_H)]
+    return f'<mesh name="{sd}_foot" vertex="{f(v)}"/>'
+
+
 def cap(a, b, r, s, name=None, rgba=WHITE):
     a, b = np.array(a) * [1, s, 1] / 1000, np.array(b) * [1, s, 1] / 1000
     n = f'name="{name}" class="collision"' if name else 'class="visual"'
@@ -84,7 +96,7 @@ def leg(d, sd):
     kz, az, so = KZ - ZR, AZ - KZ, SOLE - AZ
     x = [
         f'<body name="{sd}_hip_pitch_link" pos="{f(0, s*W/1000, 0)}">',
-        f'<joint name="{sd}_hip_pitch" axis="0 1 0" range="{f(-105*D, 60*D)}" armature="{a["rs02"]}"/>',
+        f'<joint name="{sd}_hip_pitch" axis="0 1 0" range="{f(-120*D, 60*D)}" armature="{a["rs02"]}"/>',
         inertial(hp, s),
         cyl((-24.5, 0, ZR), (26.5, 0, ZR), 28.5, s),
         box((-30, -38, -90), (46, 40, 28), s, WHITE),
@@ -108,8 +120,8 @@ def leg(d, sd):
         f'<body name="{sd}_foot" pos="{f(0, 0, az/1000)}">',
         f'<joint name="{sd}_ankle_pitch" axis="0 1 0" range="{f(-50*D, 30*D)}" armature="{a["rs00"]*ANKLE_RATIO**2:.5g}"/>',
         inertial(ft, s),
-        box((-88, -38, so), (88, 38, so + 22), s, DARK),
-        box((-88, -38, so), (88, 38, so + 22), s, DARK, f"{sd}_foot_collision"),
+        f'<geom class="visual" type="mesh" mesh="{sd}_foot" rgba="{DARK}"/>',
+        f'<geom name="{sd}_foot_collision" class="collision" type="mesh" mesh="{sd}_foot" rgba="{DARK}"/>',
         f'<site name="{sd}_foot_site" pos="{f(0, 0, so/1000)}"/>',
         "</body></body></body></body></body>",
     ]
@@ -162,6 +174,10 @@ def main(src):
     <default class="visual"><geom contype="0" conaffinity="0" group="2" mass="0"/></default>
     <default class="collision"><geom group="3" mass="0" friction="0.8 0.02 0.01"/></default>
   </default>
+  <asset>
+    {foot_mesh("l")}
+    {foot_mesh("r")}
+  </asset>
   <worldbody>
 {chr(10).join(torso)}
   </worldbody>
