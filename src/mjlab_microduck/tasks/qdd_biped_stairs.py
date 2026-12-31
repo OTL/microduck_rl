@@ -66,6 +66,7 @@ TORSO_LOW = 0.33  # m above the LOWER sole
 
 EDGE_WEIGHT = -1.5
 STUMBLE_WEIGHT = -1.0
+HEADING_WEIGHT = -4.0  # 0.5 points a step at 30 deg off, 2 at 60 (from the fourth run on)
 POSE_STD = {r".*hip_pitch.*": 0.8, r".*knee.*": 0.8, r".*ankle.*": 0.45}
 # the quiet terms stay at a third: learn the steps first, make it quiet again afterwards
 QUIET_SHARE = 0.33
@@ -235,9 +236,11 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     r["stumble"] = RewardTermCfg(
         func=microduck_mdp.qdd_feet_stumble, weight=STUMBLE_WEIGHT, params={"sensor_name": contact}
     )
+    if not play:
+        r["heading_off"] = RewardTermCfg(func=microduck_mdp.qdd_heading_off, weight=HEADING_WEIGHT)
     if play:
-        cfg.commands["twist"].schedule = PLAY_SCHEDULE
-        cfg.commands["twist"].schedule_period_s = 20.0
+        twist = {**vars(cfg.commands["twist"]), "schedule": PLAY_SCHEDULE, "schedule_period_s": 20.0}
+        cfg.commands["twist"] = microduck_mdp.SteeredScheduleCommandCfg(**twist)
     else:
         for name, w in R.QUIET_WEIGHTS.items():
             if name in ("quiet_descent", "touchdown_velocity", "foot_slip", "joint_speed"):

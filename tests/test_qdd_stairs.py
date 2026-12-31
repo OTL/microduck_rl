@@ -49,6 +49,8 @@ t.new[:] = False
 t._update_command()
 follow = env.reward_manager.get_term_cfg("follow_lin").func
 follow.v[j] = torch.tensor([float(t.asked[j, 0]), 0.0, 0.0])  # and walks on as fast as it was asked to
+turned = env.reward_manager.get_term_cfg("heading_off")
+out["turned"] = float(turned.func(env)[j]) * turned.weight
 out["dodge"] = [float(follow(env, axis="lin")[j]), float(t.vel_command_b[j, 2])]
 out["held"] = [kind[i] for i in range(16) if not bool(t.held[i]) and not bool(t.is_standing_env[i])]
 # hard landings: 24 ms of 3 g pushing back, then 96 ms of 0.5 g pushing forward; 1 g upward on average
@@ -111,6 +113,7 @@ def test_task():
     assert got["mirror"] < 1e-6
     assert all(v <= 1e-6 for v in got["worst"].values()), got["worst"]
     # turning away in front of a step and walking along it pays nothing and asks for the way back
+    assert abs(got["turned"] + 4.0) < 0.1
     assert got["dodge"][0] < 0.01 and got["dodge"][1] == 0.5
     assert all(not k.startswith(("up", "down")) for k in got["held"])
     # the controller's gravity filter with every reading stays level over hard landings, the old one does not
@@ -128,3 +131,4 @@ def test_yatai_video_shows_stairs():
     to_step = gen.sub_terrains["up"].platform_width / 2
     start, speed = S.PLAY_SCHEDULE[1][:2]
     assert (cfg.episode_length_s - start) * speed > to_step + 3 * S.PLAY_TREAD  # three steps within the 4 s of a video
+    assert type(cfg.commands["twist"]).__name__ == "SteeredScheduleCommandCfg"  # steers back to the stairs

@@ -10871,6 +10871,17 @@ def qdd_feet_stumble(env: ManagerBasedRlEnv, sensor_name: str, ratio: float = 2.
     return cost
 
 
+def qdd_heading_off(env: ManagerBasedRlEnv, command_name: str = "twist") -> torch.Tensor:
+    """COST in [0, 2]: 1 - cos of the angle between the torso and the asked direction, where the command holds one
+    (StairsVelocityCommand). The yaw command alone let the policy drift 30 - 80 deg off while it climbed; most runs
+    that fell on 10 - 15 cm steps in the robot's simulation had turned first (2026-12-31)."""
+    t = env.command_manager.get_term(command_name)
+    on = (t.held & ~t.is_standing_env & ~t.new).float()
+    cost = torch.nan_to_num(1.0 - torch.cos(t.direction - t.robot.data.heading_w)) * on
+    env.extras.setdefault("log", {})["Metrics/heading_off"] = cost.sum() / on.sum().clamp(min=1.0)
+    return cost
+
+
 def qdd_swing_height_over_steps(
     env: ManagerBasedRlEnv,
     around_sensor_name: str,
@@ -10962,6 +10973,28 @@ class StairsVelocityCommand(DirectionalVelocityCommand):
         self.held[env_ids], self.new[env_ids] = hold, hold
         self.asked[env_ids] = cmd[:, [0, 2]]
         self.is_world_env[env_ids] &= ~hold
+
+
+class SteeredScheduleCommand(ScheduledVelocityCommand):
+    """The scheduled command for the play env of the stairs task, kept along the world's +x like the held
+    commands of StairsVelocityCommand (without it one slip to the side turned a video of climbing into one of
+    walking along a step)."""
+
+    def _apply_schedule(self, env_ids: torch.Tensor | None = None) -> None:
+        super()._apply_schedule(env_ids)
+        i = slice(None) if env_ids is None else env_ids
+        cmd, off = self.vel_command_b[i].clone(), -self.robot.data.heading_w[i]
+        off = torch.atan2(torch.sin(off), torch.cos(off))
+        go = (cmd[:, 0] > 0.0).float()
+        self.vel_command_b[i] = torch.stack(
+            (cmd[:, 0] * torch.cos(off), cmd[:, 0] * torch.sin(off), cmd[:, 2] + go * off.clamp(-0.5, 0.5)), dim=1
+        )
+
+
+@_dataclass(kw_only=True)
+class SteeredScheduleCommandCfg(ScheduledVelocityCommandCfg):
+    def build(self, env: ManagerBasedRlEnv) -> SteeredScheduleCommand:
+        return SteeredScheduleCommand(self, env)
 
 
 def play_next_terrain(env: ManagerBasedRlEnv, env_ids: torch.Tensor) -> None:
