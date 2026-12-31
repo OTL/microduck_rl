@@ -433,6 +433,22 @@ def make_qdd_biped_quiet_env_cfg(kind: str, play: bool = False, imu: bool = Fals
     return cfg
 
 
+def _box_soles(cfg: ManagerBasedRlEnvCfg) -> None:
+    """v2.0 on box ground: soles made of boxes, a mesh sole sinks into the steps (rc.BOX_SOLES)."""
+    robot = cfg.scene.entities["robot"]
+    robot.spec_fn = partial(_box_sole_spec, robot.spec_fn)
+    for name in ("foot_friction", "foot_solref"):
+        if name in cfg.events:
+            cfg.events[name].params["asset_cfg"].geom_names = rc.BOX_FOOT_GEOMS
+    # one reading per foot, whichever of its boxes touches
+    feet = next(s for s in cfg.scene.sensors if s.name == "feet_ground_contact")
+    feet.primary = replace(feet.primary, mode="body", pattern=r"^(l_foot|r_foot)$")
+
+
+def _box_sole_spec(inner):
+    return rc.add_box_soles(inner())
+
+
 def _make(kind: str, play: bool, imu: bool = False) -> ManagerBasedRlEnvCfg:
     if kind == "run":
         cfg = _make("flat", play, imu)
@@ -468,6 +484,8 @@ def _make(kind: str, play: bool, imu: bool = False) -> ManagerBasedRlEnvCfg:
         # mjlab builds its buffers from the compiled pose, the robot at the world origin: there it
         # may be inside a grid tile or a stair (seen: 165 contacts)
         cfg.sim.nconmax = 250
+        if qdd_v2.V2:
+            _box_soles(cfg)
     if kind == "rough" and not play:
         cfg.curriculum["terrain_levels"] = CurriculumTermCfg(
             func=microduck_mdp.qdd_terrain_levels_follow, params={"min_follow": MIN_FOLLOW_TO_CLIMB}

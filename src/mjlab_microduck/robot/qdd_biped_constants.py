@@ -33,6 +33,7 @@ import re
 from pathlib import Path
 
 import mujoco
+import numpy as np
 from mjlab.actuator import BuiltinPositionActuatorCfg
 from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
 from mjlab.utils.spec_config import CollisionCfg
@@ -69,6 +70,12 @@ QDD_JOINT_NAMES = tuple(
 TORSO_BODY = "torso"
 FOOT_SITES = ("l_foot_site", "r_foot_site")
 FOOT_GEOMS = ("l_foot_collision", "r_foot_collision")
+# v2.0's sole is a mesh (a 12-corner outline). mujoco_warp 3.8.1 finds 1-2 contacts between a
+# mesh and a box where a plane gives 3-4: on stairs the foot sank 4-5 cm into the step. On box
+# ground the sole is these two boxes instead (left foot, x and y ranges in m; the right one is
+# mirrored in y), both inside the outline to 7 mm. Used by add_box_soles().
+BOX_SOLES = {"foot": ((-0.077, 0.086), (-0.034, 0.028)), "foot_wide": ((-0.045, 0.064), (-0.0405, 0.0345))}
+BOX_FOOT_GEOMS = tuple(f"{s}_{n}_collision" for s in "lr" for n in BOX_SOLES)
 
 # --- Default pose: robot/model.py crouch_pose(45 deg) --------------------------
 CROUCH_KNEE_DEG = 45.0
@@ -160,14 +167,39 @@ QDD_ACTION_SCALE = 0.25
 # condim 1, used to detect falls (torso) and leg-leg self-collision.
 FULL_COLLISION = CollisionCfg(
     geom_names_expr=(r".*_collision",),
-    condim={r"^(l|r)_foot_collision$": 3, r".*_collision": 1},
-    priority={r"^(l|r)_foot_collision$": 1},
-    friction={r"^(l|r)_foot_collision$": (0.8,)},
+    condim={r"^(l|r)_foot(_wide)?_collision$": 3, r".*_collision": 1},
+    priority={r"^(l|r)_foot(_wide)?_collision$": 1},
+    friction={r"^(l|r)_foot(_wide)?_collision$": (0.8,)},
 )
 
 
 def get_qdd_biped_spec() -> mujoco.MjSpec:
     return mujoco.MjSpec.from_file(str(QDD_BIPED_XML))
+
+
+def add_box_soles(spec: mujoco.MjSpec) -> mujoco.MjSpec:
+    """The mesh soles of v2.0 as boxes with the same top and bottom (see BOX_SOLES)."""
+    for side in "lr":
+        body = spec.body(f"{side}_foot")
+        old = next(g for g in body.geoms if g.name == f"{side}_foot_collision")
+        z = np.asarray(spec.mesh(old.meshname).uservert).reshape(-1, 3)[:, 2]
+        settings = {k: getattr(old, k) for k in ("rgba", "group", "contype", "conaffinity")}
+        default = old.classname
+        spec.delete(old)
+        for name, (x, y) in BOX_SOLES.items():
+            lo, hi = np.array([x[0], y[0], z.min()]), np.array([x[1], y[1], z.max()])
+            pos = (lo + hi) / 2
+            if side == "r":
+                pos[1] = -pos[1]
+            body.add_geom(
+                default=default,
+                name=f"{side}_{name}_collision",
+                type=mujoco.mjtGeom.mjGEOM_BOX,
+                pos=pos,
+                size=(hi - lo) / 2,
+                **settings,
+            )
+    return spec
 
 
 def get_qdd_biped_robot_cfg() -> EntityCfg:
@@ -293,7 +325,7 @@ GETUP_COLLISION = CollisionCfg(
     conaffinity={_FLOOR_ONLY: GETUP_SELF_CONAFFINITY, r".*_collision": 1},
     condim={r".*_collision": 3},
     priority={r".*_collision": 1},
-    friction={r"^(l|r)_foot_collision$": (0.8,), r".*_collision": (BODY_FRICTION,)},
+    friction={r"^(l|r)_foot(_wide)?_collision$": (0.8,), r".*_collision": (BODY_FRICTION,)},
 )
 
 

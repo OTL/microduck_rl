@@ -79,6 +79,35 @@ for n in (0, 1, 16):
     noisy._draw(torch.arange(n))
 seen = torch.stack([noisy(env, **cfg.observations["actor"].terms["floor_map"].params) for _ in range(300)])
 out["noisy"] = [bool(torch.isfinite(seen).all()), float((seen[0] - seen[-1]).abs().max())]
+# the soles on a step: a little tilted, 4 mm deep, the whole foot on the box
+import mujoco, mujoco_warp as mjw, numpy as np
+m = env.sim.mj_model
+out["soles"] = {}
+for body in ("l_foot", "r_foot"):
+    geoms = [i for i in range(m.ngeom) if m.geom(i).name.startswith(f"robot/{body}") and m.geom_contype[i]]
+    xml = "".join(
+        f'<geom type="box" size="{" ".join(map(str, m.geom_size[i]))}" pos="{" ".join(map(str, m.geom_pos[i]))}" mass="1"/>'
+        for i in geoms
+        if m.geom_type[i] == mujoco.mjtGeom.mjGEOM_BOX
+    )
+    if not xml:
+        break
+    step = '<geom type="box" size=".15 1.6 .25" pos="0 0 -.25"/>'
+    foot = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{step}<body><freejoint/>{xml}</body></worldbody></mujoco>")
+    cfg.sim.mujoco.apply(foot)
+    rng, poses = np.random.default_rng(0), []
+    for _ in range(100):
+        quat = np.zeros(4)
+        mujoco.mju_euler2Quat(quat, np.radians([rng.uniform(-1, 1), rng.uniform(-1, 1), rng.uniform(-30, 30)]), "XYZ")
+        poses.append([rng.uniform(-0.02, 0.02), rng.uniform(-0.5, 0.5), 0.046, *quat])
+    d = mjw.make_data(foot, nworld=100, nconmax=40, njmax=200)
+    d.qpos.assign(np.array(poses, dtype=np.float32))
+    mjw.forward(mjw.put_model(foot), d)
+    n = int(d.nacon.numpy()[0])
+    w, p = d.contact.worldid.numpy()[:n], d.contact.pos.numpy()[:n]
+    out["soles"][body] = float(min(np.ptp(p[w == i][:, 0]) for i in range(100) if (w == i).any())), int(min(np.bincount(w, minlength=100)))
+s = env.scene["feet_ground_contact"].data.found
+out["feet"] = list(s.shape)
 print("OUT" + json.dumps(out))
 """
 
@@ -137,6 +166,9 @@ def test_task():
     assert all(not k.startswith(("up", "down")) for k in got["held"])
     # the controller's gravity filter with every reading stays level over hard landings, the old one does not
     assert got["tilt"][0] < 0.03 and got["tilt"][1] > 0.08, got["tilt"]
+    # every foot stands on a step with the length of its sole (a mesh sole gave 1-2 points and sank)
+    assert set(got["soles"]) == {"l_foot", "r_foot"} and got["feet"] == [16, 2]
+    assert all(span > 0.1 and n >= 4 for span, n in got["soles"].values()), got["soles"]
 
 
 def test_yatai_video_shows_stairs():
