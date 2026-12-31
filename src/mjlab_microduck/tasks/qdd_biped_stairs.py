@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import mjlab.terrains as terrain_gen
 from mjlab.envs import ManagerBasedRlEnvCfg
-from mjlab.managers import ObservationTermCfg, RewardTermCfg, TerminationTermCfg
+from mjlab.managers import EventTermCfg, ObservationTermCfg, RewardTermCfg, TerminationTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ObjRef, TerrainHeightSensorCfg
 from mjlab.terrains.terrain_generator import TerrainGeneratorCfg
@@ -79,11 +79,12 @@ AXIS = dict(
     rel_axis_turn=0.12,
     axis_forward=(0.2, 0.6),
 )
-# The play env is what yatai's videos show: one robot, 4 s every 15 minutes and 12 s at the end. One flight of
-# stairs up, the same in every video, 0.4 m in front of the robot, walking from the start (with the terrains of
-# the training, one robot stands on "flat", the first type, and 4 s end before the first step).
+# The play env is what yatai's videos show: one robot, 12 s (--snap-s 12). An episode of 4 s in each of PLAY_PLACES,
+# the same in every video, 0.4 m in front of the first step, walking from the start (with the terrains of the
+# training, one robot stands on "flat", the first type).
 PLAY_SCHEDULE = ((0.0, 0.0, 0.0, 0.0), (0.3, 0.5, 0.0, 0.0), (18.0, 0.0, 0.0, 0.0))
-PLAY_STEP, PLAY_TREAD, PLAY_PLATFORM = 0.10, 0.30, 0.8  # m
+PLAY_STEP, PLAY_TREAD, PLAY_PLATFORM, PLAY_BLOCK = 0.10, 0.30, 0.8, 0.08  # m
+PLAY_PLACES, PLAY_PLACE_S = ("up", "down", "grid"), 4.0
 
 
 def stairs_terrains_cfg(size: float, rows: int) -> TerrainGeneratorCfg:
@@ -132,14 +133,27 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     terrain = cfg.scene.terrain.terrain_generator = stairs_terrains_cfg(old.size[0], old.num_rows)
     terrain.difficulty_range = old.difficulty_range
     if play:
-        up = terrain_gen.BoxInvertedPyramidStairsTerrainCfg(
+        step = dict(
             proportion=1.0,
             step_height_range=(PLAY_STEP, PLAY_STEP),
             step_width=PLAY_TREAD,
             platform_width=PLAY_PLATFORM,
             border_width=BORDER,
         )
-        terrain.sub_terrains, terrain.num_rows, terrain.num_cols = {"up": up}, 1, 1
+        places = {
+            "up": terrain_gen.BoxInvertedPyramidStairsTerrainCfg(**step),
+            "down": terrain_gen.BoxPyramidStairsTerrainCfg(**step),
+            "grid": terrain_gen.BoxRandomGridTerrainCfg(
+                proportion=1.0,
+                grid_width=0.35,
+                grid_height_range=(PLAY_BLOCK, PLAY_BLOCK),
+                platform_width=PLAY_PLATFORM,
+            ),
+        }
+        terrain.sub_terrains = {n: places[n] for n in PLAY_PLACES}
+        terrain.num_rows, terrain.num_cols = 1, len(PLAY_PLACES)
+        cfg.episode_length_s = PLAY_PLACE_S
+        cfg.events = {"next_place": EventTermCfg(func=microduck_mdp.play_next_terrain, mode="reset"), **cfg.events}
         cfg.events["reset_base"].params["pose_range"] = {"z": (0.01, 0.01)}  # facing the steps (+x)
         cfg.viewer.azimuth, cfg.viewer.elevation, cfg.viewer.distance = 60.0, -15.0, 2.0
 

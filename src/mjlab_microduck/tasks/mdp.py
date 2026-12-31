@@ -10960,6 +10960,18 @@ class StairsVelocityCommand(DirectionalVelocityCommand):
         self.is_world_env[env_ids] &= ~hold
 
 
+def play_next_terrain(env: ManagerBasedRlEnv, env_ids: torch.Tensor) -> None:
+    """EVENT (reset, before reset_base; play only): each episode on the next terrain type, for a video of all."""
+    terrain = env.scene.terrain
+    if not bool((env.episode_length_buf[env_ids] > 0).any()):
+        return  # the resets before the first step: start on the first type
+    n = terrain.terrain_origins.shape[1]
+    terrain.terrain_types[env_ids] = (terrain.terrain_types[env_ids] + 1) % n
+    terrain.env_origins[env_ids] = terrain.terrain_origins[
+        terrain.terrain_levels[env_ids], terrain.terrain_types[env_ids]
+    ]
+
+
 @_dataclass(kw_only=True)
 class StairsVelocityCommandCfg(DirectionalVelocityCommandCfg):
     forward_only_types: tuple[str, ...] = ()

@@ -102,7 +102,8 @@ def test_yatai_video_shows_stairs():
 
     cfg = S.make_qdd_biped_stairs_env_cfg(play=True)
     gen = cfg.scene.terrain.terrain_generator
-    assert list(gen.sub_terrains) == ["up"]
+    assert list(gen.sub_terrains) == ["up", "down", "grid"] and gen.num_cols == 3
+    assert next(iter(cfg.events)) == "next_place"  # before reset_base
     to_step = gen.sub_terrains["up"].platform_width / 2
     start, speed = S.PLAY_SCHEDULE[1][:2]
-    assert (4.0 - start) * speed > to_step + 3 * S.PLAY_TREAD  # three steps within the 4 s of a video
+    assert (cfg.episode_length_s - start) * speed > to_step + 3 * S.PLAY_TREAD  # three steps within the 4 s of a video
