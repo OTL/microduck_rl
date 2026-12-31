@@ -27,12 +27,15 @@ def main():
     ap.add_argument("--levels", type=int, nargs="*", default=[1, 3, 5])
     ap.add_argument("--envs", type=int, default=128)
     ap.add_argument("--seconds", type=float, default=12.0)
+    ap.add_argument("--no-stall", action="store_true", help="do not end episodes that stand still")
     a = ap.parse_args()
 
     cfg = load_env_cfg(TASK, play=False)
     cfg.scene.num_envs = a.envs
     for name in [n for n in cfg.curriculum if "terrain" in n]:
         cfg.curriculum.pop(name)
+    if a.no_stall:
+        cfg.terminations.pop("stalled")
     env = ManagerBasedRlEnv(cfg, device="cpu")
     net = ort.InferenceSession(a.policy)
     inp = net.get_inputs()[0].name

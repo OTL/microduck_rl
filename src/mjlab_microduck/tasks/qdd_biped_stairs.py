@@ -74,6 +74,8 @@ EDGE_WEIGHT = -1.5
 STUMBLE_WEIGHT = -1.0
 HEADING_WEIGHT = -4.0  # 0.5 points a step at 30 deg off, 2 at 60 (from the fourth run on)
 POSE_STD = {r".*hip_pitch.*": 0.8, r".*knee.*": 0.8, r".*ankle.*": 0.45}
+# From the seventh run on: standing still with a command ends the episode after 3.2 s, like a fall
+STALL = dict(share=0.2, tau_s=2.0)
 # the quiet terms stay at a third: learn the steps first, make it quiet again afterwards
 QUIET_SHARE = 0.33
 # 3 in the quiet task. Standing in front of the stairs never falls: with 3 it got 10.1 points a step and walking
@@ -263,6 +265,8 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         func=microduck_mdp.qdd_torso_low_over_soles,
         params={"minimum": TORSO_LOW, "asset_cfg": SceneEntityCfg("robot", site_names=FOOT_SITES)},
     )
+    if not play:
+        cfg.terminations["stalled"] = TerminationTermCfg(func=microduck_mdp.qdd_stalled, params=STALL)
     return cfg
 
 

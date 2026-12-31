@@ -53,6 +53,18 @@ turned = env.reward_manager.get_term_cfg("heading_off")
 out["turned"] = float(turned.func(env)[j]) * turned.weight
 out["dodge"] = [float(follow(env, axis="lin")[j]), float(t.vel_command_b[j, 2])]
 out["held"] = [kind[i] for i in range(16) if not bool(t.held[i]) and not bool(t.is_standing_env[i])]
+# standing still with a held forward command ends the episode after 3.2 s, half the asked speed does not
+out["stalled"] = []
+stall = env.termination_manager.get_term_cfg("stalled")
+for speed in (0.0, 0.5):
+    w = torch.zeros(16, 6)
+    w[:, 0], w[:, 1] = [speed * t.asked[:, 0] * f(t.direction) for f in (torch.cos, torch.sin)]
+    env.scene["robot"].write_root_link_velocity_to_sim(w)
+    env.sim.forward()
+    stall.func.reset()
+    ends = [bool(stall.func(env, **stall.params)[j]) for _ in range(int(6.0 / env.step_dt))]
+    out["stalled"].append(ends.index(True) * env.step_dt if any(ends) else None)
+stall.func.reset()
 # hard landings: 24 ms of 3 g pushing back, then 96 ms of 0.5 g pushing forward; 1 g upward on average
 act, data = env.action_manager.get_term("joint_pos"), env.scene["robot"].data
 env.scene["robot"].write_root_link_velocity_to_sim(torch.zeros(16, 6))
@@ -166,6 +178,7 @@ def test_task():
     assert all(not k.startswith(("up", "down")) for k in got["held"])
     # the controller's gravity filter with every reading stays level over hard landings, the old one does not
     assert got["tilt"][0] < 0.03 and got["tilt"][1] > 0.08, got["tilt"]
+    assert abs(got["stalled"][0] - 3.2) < 0.1 and got["stalled"][1] is None, got["stalled"]
     # every foot stands on a step with the length of its sole (a mesh sole gave 1-2 points and sank)
     assert set(got["soles"]) == {"l_foot", "r_foot"} and got["feet"] == [16, 2]
     assert all(span > 0.1 and n >= 4 for span, n in got["soles"].values()), got["soles"]

@@ -17,7 +17,7 @@ from mjlab.entity import Entity
 from mjlab.tasks.velocity.mdp.velocity_command import UniformVelocityCommand, UniformVelocityCommandCfg
 from mjlab.tasks.velocity.mdp import observations as _velocity_obs
 from mjlab.managers.command_manager import CommandTerm
-from mjlab.managers import CommandTermCfg, RewardTermCfg
+from mjlab.managers import CommandTermCfg, RewardTermCfg, TerminationTermCfg
 from mjlab.managers.event_manager import requires_model_fields
 from mjlab.utils.lab_api.math import matrix_from_quat, wrap_to_pi, quat_apply, quat_apply_inverse, quat_from_angle_axis, yaw_quat
 from rsl_rl.algorithms.ppo import PPO as _PPO
@@ -10915,6 +10915,29 @@ def qdd_torso_low_over_soles(env: ManagerBasedRlEnv, minimum: float, asset_cfg: 
     """TERMINATION: torso origin less than ``minimum`` m above the lower sole."""
     d = env.scene[asset_cfg.name].data
     return d.root_link_pos_w[:, 2] - d.site_pos_w[:, asset_cfg.site_ids, 2].amin(dim=1) < minimum
+
+
+class qdd_stalled:
+    """TERMINATION: with a held direction (StairsVelocityCommand) the torso made less than ``share`` of the asked
+    speed along it, averaged over ``tau_s`` (EMA, 1 when the command is new: standing still ends the episode after
+    tau_s * ln(1 / share)). Without it a robot in front of a tall step down kept the points for standing upright and
+    did not fall: in the robot's simulation run 6 climbed 15 cm steps 9 times out of 9 and then paced along the top
+    edge, facing sideways, 7 times out of 9 (2027-01-01)."""
+
+    def __init__(self, cfg: TerminationTermCfg, env: ManagerBasedRlEnv):
+        self.made = torch.ones(env.num_envs, device=env.device)
+
+    def __call__(self, env: ManagerBasedRlEnv, share: float, tau_s: float, command_name: str = "twist") -> torch.Tensor:
+        t = env.command_manager.get_term(command_name)
+        v = t.robot.data.root_link_lin_vel_w
+        ahead = v[:, 0] * torch.cos(t.direction) + v[:, 1] * torch.sin(t.direction)
+        now = torch.nan_to_num(ahead / t.asked[:, 0].clamp(min=0.1)).clamp(-1.0, 1.5)
+        on = t.held & ~t.is_standing_env & ~t.new
+        self.made = torch.where(on, self.made + (env.step_dt / tau_s) * (now - self.made), torch.ones_like(now))
+        return self.made < share
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        self.made[env_ids if env_ids is not None else slice(None)] = 1.0
 
 
 class StairsVelocityCommand(DirectionalVelocityCommand):
