@@ -76,6 +76,17 @@ print("OUT" + json.dumps(out))
 """
 
 
+def test_edges_down_are_late_and_steps_up_are_not():
+    x = torch.arange(fm.NX)
+    down = torch.where(x < 8, 0.0, -0.15).repeat(fm.NY)
+    h = torch.stack([down, -down])
+    out = fm.late_edges(h, torch.tensor([2, 2]), 0.0, 0.0).view(2, fm.NY, fm.NX)
+    assert torch.equal(out[0, 3], torch.where(x < 10, 0.0, -0.15)) and torch.equal(out[1].flatten(), h[1])
+    assert torch.equal(fm.late_edges(h, torch.zeros(2, dtype=torch.long), 0.5, 0.0), h)
+    mixed = fm.late_edges(h, torch.zeros(2, dtype=torch.long), 0.0, 1.0).view(2, fm.NY, fm.NX)
+    assert ((mixed[0, :, 8] < 0.0) & (mixed[0, :, 8] > -0.15)).all() and torch.equal(mixed[0, :, :8], h[0].view(fm.NY, -1)[:, :8])
+
+
 def test_widened_policy_is_the_same_policy():
     torch.manual_seed(0)
     w = torch.randn(4, 53)

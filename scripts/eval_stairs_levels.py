@@ -47,7 +47,7 @@ def main():
         alive = torch.ones(a.envs, dtype=torch.bool)
         follow, n = torch.zeros(a.envs), 0
         why = {k: Counter() for k in kinds}
-        over = torch.zeros(a.envs)
+        over, slow, peak = torch.zeros(a.envs), torch.zeros(a.envs), torch.zeros(a.envs)
         for _ in range(int(a.seconds / env.step_dt)):
             o = obs["actor"].cpu().numpy().astype(np.float32)
             act = torch.tensor(np.concatenate([net.run(None, {inp: row[None]})[0] for row in o]))
@@ -62,14 +62,18 @@ def main():
             cmd = env.command_manager.get_command("twist")[:, :2]
             c = cmd.norm(dim=1)
             ahead = (term.v[:, :2] * cmd).sum(1) / c.clamp(min=1e-3) - c
-            over += torch.where(alive & (c > 0.1), ahead, torch.zeros(1))
+            ahead = torch.where(alive & (c > 0.1), ahead, torch.zeros(1))
+            over += ahead
+            slow += (ahead - slow) * env.step_dt / 0.5  # the last half a second or so
+            peak = torch.maximum(peak, slow)
             n += 1
         print(f"row {level}")
         for i, k in enumerate(kinds):
             m = types == i
             print(
                 f"  {k:8s} fell {int((~alive[m]).sum()):2d}/{int(m.sum()):2d}  follow {follow[m & alive].mean() / n:.2f}"
-                f"  faster than asked {over[m & alive].mean() / n:+.2f} m/s  {dict(why[k])}",
+                f"  faster than asked {over[m & alive].mean() / n:+.2f} m/s"
+                f" (peak {peak[m & alive].mean():.2f}, before a fall {peak[m & ~alive].mean():.2f})  {dict(why[k])}",
                 flush=True,
             )
 

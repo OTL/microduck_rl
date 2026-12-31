@@ -89,6 +89,7 @@ class FloorMapObs:
         self.raise_ = torch.zeros(n, 1, device=dev)
         self.tilt = torch.zeros(n, 2, device=dev)
         self.blind = torch.zeros(n, 1, dtype=torch.bool, device=dev)
+        self.late = torch.zeros(n, dtype=torch.long, device=dev)
         self.reset(None)
 
     def _draw(self, ids: torch.Tensor) -> None:
@@ -101,6 +102,8 @@ class FloorMapObs:
         self.sensor.yaw[ids] = u(1, p["yaw_rad"])[:, 0]
         self.raise_[ids] = u(1, p["raise_m"])
         self.tilt[ids] = u(2, p["tilt_rad"])
+        share = torch.tensor(p.get("late_edge") or (1.0,), device=dev)
+        self.late[ids] = torch.multinomial(share, m, replacement=True)
 
     def reset(self, env_ids=None) -> None:
         ids = torch.arange(self.env.num_envs, device=self.env.device)
@@ -124,6 +127,9 @@ class FloorMapObs:
         spike_m: float = 0.0,
         redraw_s: float = 0.0,
         blind_share: float = 0.0,
+        late_edge: tuple[float, ...] = (),
+        late_flicker: float = 0.0,
+        mixed_edge: float = 0.0,
     ) -> torch.Tensor:
         d = self.sensor.data
         torso_z = d.frame_pos_w[:, 0, 2:3]
@@ -131,6 +137,8 @@ class FloorMapObs:
             self.sites = env.scene["robot"].find_sites(list(sole_sites), preserve_order=True)[0]
         flat = env.scene["robot"].data.site_pos_w[:, self.sites, 2].amin(dim=1, keepdim=True) - torso_z + H0
         h = torch.where(d.distances >= 0, d.hit_pos_w[..., 2] - torso_z + H0, flat)
+        if late_edge:
+            h = late_edges(h, self.late, late_flicker, mixed_edge)
         h = h + self.raise_ + self.tilt[:, :1] * self.xy[:, 0] + self.tilt[:, 1:] * self.xy[:, 1]
         h = torch.where(self.blind, flat.expand_as(h), h)
         if cell_m > 0.0:
@@ -141,6 +149,21 @@ class FloorMapObs:
         if redraw_s > 0.0:  # new errors now and then: the map is measured again while it walks
             self._draw(torch.nonzero(torch.rand(env.num_envs, device=env.device) < env.step_dt / redraw_s).flatten())
         return torch.nan_to_num(h, nan=0.0).clamp(-CLIP, CLIP)
+
+
+def late_edges(h: torch.Tensor, late: torch.Tensor, flicker: float, mixed: float) -> torch.Tensor:
+    """What the camera's map gets wrong next to an edge down [B, SIZE]: it hides the floor behind it, so the map has
+    the upper floor go on for ``late`` [B] cells more (with ``flicker``: a share of the rows one more). Steps up are
+    where they are. ``mixed``: share of the cells at any edge with a height between the two sides."""
+    g = h.view(-1, NY, NX)
+    n = late[:, None] + (torch.rand(g.shape[:2], device=h.device) < flicker) * (late > 0)[:, None]
+    out = g
+    for k in range(1, int(n.max()) + 1):
+        back = torch.cat([g[..., :1].expand(-1, -1, k), g[..., :-k]], dim=-1)  # the height k cells nearer
+        out = torch.where((n >= k)[..., None], torch.maximum(out, back), out)
+    near = torch.cat([out[..., :1], out[..., :-1]], dim=-1)
+    mix = ((out - near).abs() > 0.04) & (torch.rand_like(out) < mixed)
+    return torch.where(mix, near + torch.rand_like(out) * (out - near), out).view_as(h)
 
 
 def policy_io_term(start: int) -> dict:

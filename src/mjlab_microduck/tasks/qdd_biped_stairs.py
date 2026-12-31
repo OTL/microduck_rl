@@ -46,7 +46,7 @@ HOLD_TYPES = (*STAIR_TYPES, "grid", "boards")  # forward commands keep their dir
 
 # Errors of the robot's map (assumed; the controller's own map in the robo repo's simulation is the check)
 MAP_NOISE = dict(
-    shift_m=0.03,
+    shift_m=0.05,  # 0.03 until the fourth run
     yaw_rad=0.05,
     raise_m=0.02,
     tilt_rad=0.03,
@@ -55,6 +55,12 @@ MAP_NOISE = dict(
     spike_m=0.10,
     redraw_s=3.0,
     blind_share=0.08,
+    # from the fifth run on. In the robot's simulation a fifth of the cells was more than 5 cm off on the way down,
+    # mostly with the edge too far ahead; the same policy with the true map got down 15 cm steps 6 times out of 9
+    # instead of 1 (2027-01-01).
+    late_edge=(0.4, 0.3, 0.2, 0.1),  # share of the time that edges down are 0, 1, 2, 3 cells (5 cm) late
+    late_flicker=0.3,
+    mixed_edge=0.15,
 )
 
 SOLE_X = (-0.085, -0.04, 0.0, 0.045, 0.09)  # m, under the sole (it is 187 x 86 mm)
