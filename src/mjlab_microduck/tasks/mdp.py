@@ -11005,6 +11005,48 @@ def qdd_heading_off(env: ManagerBasedRlEnv, command_name: str = "twist") -> torc
     return cost
 
 
+class qdd_sideways:
+    """COST [m/s]: speed across the held direction (StairsVelocityCommand), averaged over ``tau_s``, beyond ``margin``.
+    Without it the stairs policies slid 0.8 m down a cross slope of 15 deg (2027-01-01)."""
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+        self.v = torch.zeros(env.num_envs, device=env.device)
+
+    def __call__(
+        self, env: ManagerBasedRlEnv, tau_s: float, margin: float, cap: float = 0.3, command_name: str = "twist"
+    ) -> torch.Tensor:
+        t = env.command_manager.get_term(command_name)
+        v = torch.nan_to_num(t.robot.data.root_link_lin_vel_w)
+        across = v[:, 1] * torch.cos(t.direction) - v[:, 0] * torch.sin(t.direction)
+        on = t.held & ~t.is_standing_env & ~t.new
+        self.v = torch.where(on, self.v + (env.step_dt / tau_s) * (across - self.v), torch.zeros_like(across))
+        cost = (self.v.abs() - margin).clamp(0.0, cap)
+        env.extras.setdefault("log", {})["Metrics/sideways"] = cost.sum() / on.float().sum().clamp(min=1.0)
+        return cost
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        self.v[env_ids if env_ids is not None else slice(None)] = 0.0
+
+
+def qdd_face_along_x(env: ManagerBasedRlEnv, env_ids: torch.Tensor, types: tuple[str, ...], spread: float) -> None:
+    """EVENT (reset, after reset_base): on ``types`` (slopes that run along x) face +x or -x, within ``spread`` rad."""
+    from mjlab.utils.lab_api.math import quat_from_euler_xyz
+
+    terrain, robot = env.scene.terrain, env.scene["robot"]
+    names = list(terrain.cfg.terrain_generator.sub_terrains.keys())
+    kinds = torch.tensor([n in types for n in names], device=env.device)
+    ids = env_ids[kinds[terrain.terrain_types[env_ids]]]
+    if len(ids) == 0:
+        return
+    yaw = math.pi * torch.randint(0, 2, (len(ids),), device=env.device) + spread * (
+        2.0 * torch.rand(len(ids), device=env.device) - 1.0
+    )
+    zero = torch.zeros_like(yaw)
+    # from qpos: root_link_pos_w still is where the last episode ended
+    pos = env.sim.data.qpos[ids][:, robot.indexing.free_joint_q_adr[:3]]
+    robot.write_root_link_pose_to_sim(torch.cat((pos, quat_from_euler_xyz(zero, zero, yaw)), dim=1), env_ids=ids)
+
+
 def qdd_swing_height_over_steps(
     env: ManagerBasedRlEnv,
     around_sensor_name: str,
@@ -11081,11 +11123,13 @@ class StairsVelocityCommand(DirectionalVelocityCommand):
         self.new = torch.zeros(n, dtype=torch.bool, device=dev)  # direction to be taken at the next update
         self.direction = torch.zeros(n, device=dev)
         self.asked = torch.zeros(n, 2, device=dev)  # forward speed, turn rate
+        self.along_x = torch.zeros(n, dtype=torch.bool, device=dev)  # cfg.along_x_types
 
     def _update_command(self) -> None:
         super()._update_command()
         c, heading = self.cfg, self.robot.data.heading_w
-        self.direction = torch.where(self.new, heading, self.direction + self.asked[:, 1] * self._env.step_dt)
+        start = torch.where(self.along_x, math.pi * torch.round(heading / math.pi), heading)
+        self.direction = torch.where(self.new, start, self.direction + self.asked[:, 1] * self._env.step_dt)
         self.new[:] = False
         off = self.direction - heading
         off = torch.atan2(torch.sin(off), torch.cos(off))
@@ -11103,12 +11147,15 @@ class StairsVelocityCommand(DirectionalVelocityCommand):
         names = list(terrain.cfg.terrain_generator.sub_terrains.keys())
         kinds = torch.tensor([n in c.forward_only_types for n in names], device=dev)
         on = kinds[terrain.terrain_types[env_ids]] & (terrain.terrain_levels[env_ids] >= c.forward_only_level)
+        slopes = torch.tensor([n in c.along_x_types for n in names], device=dev)
+        self.along_x[env_ids] = slopes[terrain.terrain_types[env_ids]]
         ids = env_ids[on & ~self.is_standing_env[env_ids]]
         if len(ids) > 0:
             lo, hi = c.axis_forward
             cmd = torch.zeros(len(ids), 3, device=dev)
             cmd[:, 0] = lo + (hi - lo) * torch.rand(len(ids), device=dev)
             turn = (2.0 * torch.rand(len(ids), device=dev) - 1.0) * c.forward_only_turn
+            turn = torch.where(self.along_x[ids], 0.3 * turn, turn)  # they are only 5 m wide
             cmd[:, 2] = torch.where(torch.rand(len(ids), device=dev) < 0.5, turn, torch.zeros_like(turn))
             self.vel_command_b[ids] = cmd
             self.vel_command_w[ids] = cmd
@@ -11161,6 +11208,7 @@ class StairsVelocityCommandCfg(DirectionalVelocityCommandCfg):
     forward_only_level: int = 0
     forward_only_turn: float = 0.25  # rad/s
     hold_types: tuple[str, ...] = ()
+    along_x_types: tuple[str, ...] = ()  # their held direction is +x or -x, whichever is nearer
     hold_gain: float = 1.0  # rad/s of yaw command per rad off the asked direction
     hold_yaw_max: float = 0.5  # rad/s
 

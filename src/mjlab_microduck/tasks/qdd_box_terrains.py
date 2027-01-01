@@ -69,6 +69,65 @@ class BoxRampsTerrainCfg(SubTerrainCfg):
         )
 
 
+@dataclass(kw_only=True)
+class BoxSlopeTerrainCfg(SubTerrainCfg):
+    """One long slope on each side (in x) of a flat platform at the origin, the full width in y.
+
+    kind "top": down from it, back at z = 0 at the patch border; "pit": up from it; "side": the ground leans about x
+    within ``lean_over`` m (+y is the higher side) and stays so up to the border, where the next row goes on."""
+
+    kind: str
+    slope_deg_range: tuple[float, float]
+    platform: float = 1.2
+    lean_over: float = 0.6
+    strips: int = 12
+
+    def function(self, difficulty: float, spec: mujoco.MjSpec, rng: np.random.Generator) -> TerrainOutput:
+        del rng
+        body = spec.body("terrain")
+        lo, hi = self.slope_deg_range
+        a = math.radians(lo + difficulty * (hi - lo))
+        sx, sy = self.size
+        run, t = (sx - self.platform) / 2, 0.1  # m, half thickness of the slabs
+        geoms = []
+
+        def slab(x: float, z: float, length: float, roll: float = 0.0, pitch: float = 0.0):
+            """(x, sy / 2, z): the middle of its top face"""
+            assert roll == 0.0 or pitch == 0.0
+            n = np.array([math.sin(pitch), -math.sin(roll), math.cos(roll) * math.cos(pitch)])
+            half_y = sy / 2 / math.cos(roll)
+            g = body.add_geom(
+                type=mujoco.mjtGeom.mjGEOM_BOX, size=(length / 2, half_y, t), pos=np.array([x, sy / 2, z]) - t * n
+            )
+            angle = roll + pitch
+            g.quat = np.array([math.cos(angle / 2), *(math.sin(angle / 2) * np.array([roll != 0.0, pitch != 0.0, 0.0]))])
+            geoms.append(g)
+
+        if self.kind == "side":
+            top, low = 0.0, -sy / 2 * math.tan(a)
+        else:
+            top = run * math.tan(a) * (1 if self.kind == "top" else -1)
+            low = min(0.0, top)
+        slab(sx / 2, low - 0.05, sx)  # the floor below everything (at the same height every contact would be there twice)
+        slab(sx / 2, top, self.platform)
+        for side in (-1, 1):
+            if self.kind == "side":
+                d = self.lean_over / self.strips
+                for i in range(self.strips):
+                    x = self.platform / 2 + (i + 0.5) * d
+                    slab(sx / 2 + side * x, 0.0, d, roll=a * (i + 1) / self.strips)
+                rest = run - self.lean_over
+                slab(sx / 2 + side * (sx / 2 - rest / 2), 0.0, rest, roll=a)
+            else:
+                pitch = side * math.copysign(a, top)  # about y: + = down towards +x
+                slab(sx / 2 + side * (self.platform + run) / 2, top / 2, run / math.cos(a), pitch=pitch)
+        shades = [0.4 + 0.05 * (i % 4) for i in range(len(geoms))]
+        return TerrainOutput(
+            origin=np.array([sx / 2, sy / 2, top]),
+            geometries=[TerrainGeometry(geom=g, color=(s, s, s + 0.05, 1.0)) for g, s in zip(geoms, shades)],
+        )
+
+
 def qdd_box_terrains_cfg(size: float, rows: int) -> TerrainGeneratorCfg:
     return TerrainGeneratorCfg(
         size=(size, size),

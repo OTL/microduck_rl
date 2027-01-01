@@ -7,7 +7,8 @@ The blind rough policies stop at 4 cm blocks. Here:
   - it resumes a finished v2.0 walking policy (the quiet one, model_4997): the runner widens the first
     layer with zeros, so iteration 0 walks as before and only the map has to be learned;
   - terrain: stairs up and down (treads 25 and 30 cm, up to 20 cm high: Japanese houses allow 23, public
-    stairs 16-18), blocks up to 10 cm, boards up to 8 cm, ramps, flat;
+    stairs 16-18), blocks up to 10 cm, boards up to 8 cm, ramps, flat; from run 11 on long slopes up and down
+    (24 deg) and across (16 deg);
   - on higher stairs only forward commands: the camera looks forward;
   - the foot clearance is measured from the highest ground under the whole sole, a sole that hangs over an
     edge costs, so does kicking a riser;
@@ -27,7 +28,7 @@ from mjlab_microduck.robot.qdd_biped_constants import FOOT_SITES, TORSO_BODY
 from mjlab_microduck.tasks import mdp as microduck_mdp
 from mjlab_microduck.tasks import qdd_biped_real as R
 from mjlab_microduck.tasks import qdd_floor_map as fm
-from mjlab_microduck.tasks.qdd_box_terrains import BoxRampsTerrainCfg
+from mjlab_microduck.tasks.qdd_box_terrains import BoxRampsTerrainCfg, BoxSlopeTerrainCfg
 
 TASK_ID = "Mjlab-Velocity-Stairs-QddBipedArmsRealImu"
 RUN_NAME = "stairs"
@@ -40,9 +41,13 @@ BLOCK_MAX = 0.10
 BOARD_MAX = 0.08
 TREADS = (0.25, 0.30)
 PLATFORM, BORDER = 1.2, 0.3
+# Long slopes (from the eleventh run on, OTL: "slopes too"): run 10 walked 15 deg up and down, 20 deg 5 times out of 8,
+# 25 deg never, and slid down a cross slope of 15 deg (robo stairs_check.py --slope / --side)
+RAMP_MAX, SLOPE_MAX, SIDE_MAX = 15.0, 24.0, 16.0  # deg
+SLOPES = {"slope_down": ("top", 0.07), "slope_up": ("pit", 0.09), "slope_side": ("side", 0.08)}  # share of the robots
 STAIR_TYPES = tuple(f"{d}_{round(100 * t)}" for d in ("down", "up") for t in TREADS)
 FORWARD_ONLY_LEVEL = 0  # on stairs: forward commands only (3 in the first run, which found ways around the steps)
-HOLD_TYPES = (*STAIR_TYPES, "grid", "boards")  # forward commands keep their direction in the world here
+HOLD_TYPES = (*STAIR_TYPES, *SLOPES, "grid", "boards")  # forward commands keep their direction in the world here
 
 # Errors of the robot's map (assumed; the controller's own map in the robo repo's simulation is the check)
 MAP_NOISE = dict(
@@ -87,6 +92,7 @@ QUIET_CAP = 0.25  # (m/s)^2: a sole that comes down 0.5 m/s too fast
 FREE_ABOVE_M = 0.04
 # 3 in the quiet task. Standing in front of the stairs never falls: with 3 it got 10.1 points a step and walking
 # 12.5 (scripts/reward_breakdown.py)
+SIDEWAYS_WEIGHT, SIDEWAYS = -5.0, dict(tau_s=1.0, margin=0.02)  # from the eleventh run on: 0.3 a step at 0.08 m/s
 FOLLOW_WEIGHT = 6.0  # 4.5 until run 7: on 15 cm steps down, walking got 9.5 a step and waiting 10.1
 # The controller's tilt was up to 13 deg off on stairs (hard landings; robo L256): it now counts every accelerometer
 # reading while walking, with robot.toml [imu] walk_kp = 0.5. The same filter here.
@@ -100,19 +106,20 @@ AXIS = dict(
     rel_axis_turn=0.12,
     axis_forward=(0.2, 0.6),
 )
-# The play env is what yatai's videos show: one robot, 12 s (--snap-s 12). An episode of 4 s in each of PLAY_PLACES,
+# The play env is what yatai's videos show: one robot, 15 s (--snap-s 15). An episode of 3.75 s in each of PLAY_PLACES,
 # the same in every video, 0.4 m in front of the first step, walking from the start (with the terrains of the
 # training, one robot stands on "flat", the first type).
 PLAY_SCHEDULE = ((0.0, 0.0, 0.0, 0.0), (0.3, 0.5, 0.0, 0.0), (18.0, 0.0, 0.0, 0.0))
 PLAY_STEP, PLAY_TREAD, PLAY_PLATFORM, PLAY_BLOCK = 0.10, 0.30, 0.8, 0.08  # m
-PLAY_PLACES, PLAY_PLACE_S = ("up", "down", "grid"), 4.0
+PLAY_SLOPE = 15.0  # deg
+PLAY_PLACES, PLAY_PLACE_S = ("up", "down", "grid", "slope"), 3.75
 
 
 def stairs_terrains_cfg(size: float, rows: int) -> TerrainGeneratorCfg:
     sub = {
-        "flat": terrain_gen.BoxFlatTerrainCfg(proportion=0.08),
+        "flat": terrain_gen.BoxFlatTerrainCfg(proportion=0.06),
         "boards": terrain_gen.BoxRandomSpreadTerrainCfg(
-            proportion=0.10,
+            proportion=0.07,
             num_boxes=60,
             box_width_range=(0.1, 0.5),
             box_length_range=(0.1, 0.5),
@@ -120,21 +127,24 @@ def stairs_terrains_cfg(size: float, rows: int) -> TerrainGeneratorCfg:
             platform_width=0.8,
             border_width=0.25,
         ),
-        "ramps": BoxRampsTerrainCfg(proportion=0.06, slope_deg_range=(0.0, 12.0)),
+        "ramps": BoxRampsTerrainCfg(proportion=0.06, slope_deg_range=(0.0, RAMP_MAX)),
         "grid": terrain_gen.BoxRandomGridTerrainCfg(
-            proportion=0.16, grid_width=0.35, grid_height_range=(0.01, BLOCK_MAX), platform_width=1.0
+            proportion=0.13, grid_width=0.35, grid_height_range=(0.01, BLOCK_MAX), platform_width=1.0
         ),
     }
     kinds = dict(down=terrain_gen.BoxPyramidStairsTerrainCfg, up=terrain_gen.BoxInvertedPyramidStairsTerrainCfg)
     for name in STAIR_TYPES:
         d, tread = name.split("_")
         sub[name] = kinds[d](
-            proportion=0.14 if d == "up" else 0.16,  # down is the weak side (runs 1-7: 0.16 / 0.12)
+            proportion=0.10 if d == "up" else 0.12,  # down is the weak side (runs 1-7: 0.16 / 0.12, 8-10: 0.14 / 0.16)
             step_height_range=(0.02, STEP_MAX),
             step_width=int(tread) / 100,
             platform_width=PLATFORM,
             border_width=BORDER,
         )
+    for name, (kind, share) in SLOPES.items():
+        top = SIDE_MAX if kind == "side" else SLOPE_MAX
+        sub[name] = BoxSlopeTerrainCfg(proportion=share, kind=kind, slope_deg_range=(2.0, top), platform=PLATFORM)
     return TerrainGeneratorCfg(
         size=(size, size),
         border_width=10.0,
@@ -170,6 +180,9 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
                 grid_width=0.35,
                 grid_height_range=(PLAY_BLOCK, PLAY_BLOCK),
                 platform_width=PLAY_PLATFORM,
+            ),
+            "slope": BoxSlopeTerrainCfg(
+                proportion=1.0, kind="pit", slope_deg_range=(PLAY_SLOPE, PLAY_SLOPE), platform=PLAY_PLATFORM
             ),
         }
         terrain.sub_terrains = {n: places[n] for n in PLAY_PLACES}
@@ -262,6 +275,10 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     if not play:
         r["heading_off"] = RewardTermCfg(func=microduck_mdp.qdd_heading_off, weight=HEADING_WEIGHT)
         r["too_fast"] = RewardTermCfg(func=microduck_mdp.qdd_too_fast, weight=TOO_FAST_WEIGHT, params=TOO_FAST)
+        r["sideways"] = RewardTermCfg(func=microduck_mdp.qdd_sideways, weight=SIDEWAYS_WEIGHT, params=SIDEWAYS)
+        cfg.events["face_along_x"] = EventTermCfg(
+            func=microduck_mdp.qdd_face_along_x, mode="reset", params={"types": tuple(SLOPES), "spread": 0.3}
+        )
     if play:
         twist = {**vars(cfg.commands["twist"]), "schedule": PLAY_SCHEDULE, "schedule_period_s": 20.0}
         cfg.commands["twist"] = microduck_mdp.SteeredScheduleCommandCfg(**twist)
@@ -273,7 +290,8 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
                 w = FOLLOW_WEIGHT
             cfg.curriculum["quiet_weights"].params["weights"][name] = (w, w)
         twist = dict(vars(cfg.commands["twist"]))
-        twist.update(AXIS, forward_only_types=STAIR_TYPES, forward_only_level=FORWARD_ONLY_LEVEL, hold_types=HOLD_TYPES)
+        twist.update(AXIS, forward_only_types=(*STAIR_TYPES, *SLOPES), forward_only_level=FORWARD_ONLY_LEVEL)
+        twist.update(hold_types=HOLD_TYPES, along_x_types=tuple(SLOPES))
         cfg.commands["twist"] = microduck_mdp.StairsVelocityCommandCfg(**twist)
 
     # --- a fall: the height above the lower sole, not above z = 0 (the pits of "up" are 1.4 m deep)

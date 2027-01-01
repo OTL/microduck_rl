@@ -4,7 +4,7 @@
 
 If waiting pays more, the policy will learn to wait at the edge (stairs run 7, robo docs/lessons.md): run it after every
 change of a reward that touches the stairs task. ``stalled`` is off, so that waiting is seen. 24 robots on the "down"
-stairs of one row (row r: about 3 + 1.8 r cm)."""
+stairs of one row (row r: about 3 + 1.8 r cm), or on other ground: --kinds slope_up."""
 
 import argparse
 
@@ -25,6 +25,7 @@ def main():
     ap.add_argument("policy")
     ap.add_argument("--row", type=int, default=7)
     ap.add_argument("--seconds", type=float, default=6.0)
+    ap.add_argument("--kinds", nargs="*", default=["down_25", "down_30"])
     a = ap.parse_args()
     cfg = load_env_cfg(S.TASK_ID + "-MochiV2")
     cfg.scene.num_envs = ROBOTS
@@ -37,7 +38,7 @@ def main():
     inp = net.get_inputs()[0].name
     t = env.scene.terrain
     kinds = list(t.cfg.terrain_generator.sub_terrains)
-    t.terrain_types[:] = torch.tensor([kinds.index(("down_25", "down_30")[i % 2]) for i in range(ROBOTS)])
+    t.terrain_types[:] = torch.tensor([kinds.index(a.kinds[i % len(a.kinds)]) for i in range(ROBOTS)])
     t.terrain_levels[:] = a.row
     t.env_origins[:] = t.terrain_origins[t.terrain_levels, t.terrain_types]
     obs, _ = env.reset()
@@ -52,9 +53,9 @@ def main():
         ahead = v[:, 0] * torch.cos(twist.direction) + v[:, 1] * torch.sin(twist.direction)
         share = ahead / twist.asked[:, 0].clamp(min=0.1)
         made = torch.where(term | out, torch.ones(ROBOTS), made + env.step_dt * (share - made))  # 1 s average
-        down = rob.root_link_pos_w[:, 2] - t.env_origins[:, 2] < 0.40  # has left the top
+        left = (rob.root_link_pos_w - t.env_origins)[:, :2].norm(dim=1) > S.PLATFORM / 2  # has left the platform
         told = twist.held & ~twist.is_standing_env
-        for k, m in (("going", told & down & (made > 0.4)), ("waiting", told & (made < 0.2))):
+        for k, m in (("going", told & left & (made > 0.4)), ("waiting", told & (made < 0.2))):
             points[k] += rew._step_reward[m].sum(0)
             steps[k] += int(m.sum())
         for n in env.termination_manager.active_terms:

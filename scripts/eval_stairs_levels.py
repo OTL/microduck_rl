@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--levels", type=int, nargs="*", default=[1, 3, 5])
     ap.add_argument("--envs", type=int, default=128)
     ap.add_argument("--seconds", type=float, default=12.0)
+    ap.add_argument("--kinds", nargs="*", help="only these kinds of ground, in equal numbers")
     ap.add_argument("--no-stall", action="store_true", help="do not end episodes that stand still")
     a = ap.parse_args()
 
@@ -42,6 +43,8 @@ def main():
     terrain, tm = env.scene.terrain, env.termination_manager
     kinds = list(terrain.cfg.terrain_generator.sub_terrains)
     types = terrain.terrain_types
+    if a.kinds:
+        types[:] = torch.tensor([kinds.index(a.kinds[i % len(a.kinds)]) for i in range(a.envs)])
     for level in a.levels:
         terrain.terrain_levels[:] = level
         terrain.env_origins[:] = terrain.terrain_origins[terrain.terrain_levels, types]
@@ -73,6 +76,8 @@ def main():
         print(f"row {level}")
         for i, k in enumerate(kinds):
             m = types == i
+            if not m.any():
+                continue
             print(
                 f"  {k:8s} fell {int((~alive[m]).sum()):2d}/{int(m.sum()):2d}  follow {follow[m & alive].mean() / n:.2f}"
                 f"  faster than asked {over[m & alive].mean() / n:+.2f} m/s"
