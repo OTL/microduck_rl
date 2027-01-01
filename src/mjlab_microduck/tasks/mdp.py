@@ -9065,6 +9065,8 @@ class SkillClockCommand(CommandTerm):
         self.ref_roll = f(ref["roll"])
         self.ref_height = f(ref["height"])
         self.ref_quat = f(ref["quat"])
+        # turning of the torso over the planted feet [rad/s] (skill_balance)
+        self.ref_yaw_rate = f(np.gradient(ref["yaw"], env.step_dt))
         self.in_skill = torch.tensor(ref["in_skill"], dtype=torch.bool, device=dev)
         # contact schedule (schema 2): masks per skill step (all False without a flight)
         b = lambda key: torch.tensor(ref[key], dtype=torch.bool, device=dev)  # noqa: E731
@@ -9178,6 +9180,10 @@ class SkillClockCommand(CommandTerm):
         dq = torch.zeros_like(q)
         q[:, self.joint_ids] = self.ref_q[k]
         dq[:, self.joint_ids] = self.ref_dq[k]
+        if self.cfg.rsi_action_name:  # the keyed joints outside the table (arms) start where they should be too
+            act = self._env.action_manager.get_term(self.cfg.rsi_action_name)
+            i = torch.clamp(k * act._dec, 0, act._n_sub - 1)
+            q[:, act._target_ids], dq[:, act._target_ids] = act.ref_q[i], act.ref_dq[i]
         asset.write_joint_state_to_sim(q, dq, env_ids=rsi)
         root = torch.zeros(len(rsi), 13, device=self.device)
         root[:, 0:2] = asset.data.root_link_pos_w[rsi, 0:2]
@@ -9243,6 +9249,7 @@ class SkillClockCommandCfg(CommandTermCfg):
     rsi_fraction: float = 0.3
     rsi_jump_fraction: float = 0.0  # of the RSI starts: inside a jump (push-off / flight)
     rsi_height_offset: float = 0.003  # m, spawn the soles just above the floor
+    rsi_action_name: str = ""  # reference action whose targets also place the joints outside the table at an RSI start
     rsi_focus_window: tuple[float, float] | None = None  # s: part of the RSI starts in this window ...
     rsi_focus_fraction: float = 0.0  # ... (fraction of the RSI starts)
 
@@ -9306,12 +9313,17 @@ def skill_balance(
     lin_std: float,
     yaw_std: float,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    command_name: str | None = None,
 ) -> torch.Tensor:
     """REWARD in [0, 1]: the robot stays where it is (no drift / stepping / spinning):
-    exp(-|v_com_xy|^2 / lin_std^2 - w_z^2 / yaw_std^2)."""
+    exp(-|v_com_xy|^2 / lin_std^2 - w_z^2 / yaw_std^2). ``command_name``: w_z against the twist of the
+    torso that the reference asks for (a dance) instead of 0."""
     asset: Entity = env.scene[asset_cfg.name]
     v = asset.data.root_com_lin_vel_w[:, :2]
     wz = asset.data.root_link_ang_vel_w[:, 2]
+    if command_name is not None:
+        sk = _qdd_skill(env, command_name)
+        wz = wz - sk.ref_yaw_rate[sk.step_index]
     err = torch.sum(torch.square(v), dim=1) / lin_std**2 + torch.square(wz) / yaw_std**2
     return torch.nan_to_num(torch.exp(-err), nan=0.0)
 
@@ -10654,6 +10666,18 @@ class QddRealGetupReferenceActionCfg(GetupReferenceJointPositionActionCfg):
         return QddRealGetupReferenceAction(self, env)
 
 
+def qdd_feed_forward_gain(asset: Entity) -> torch.Tensor:
+    """[B, J] what a torque feed-forward is scaled with: as kp, by the flex in series. Not where the rotor is a body of
+    its own (RotorOnFlex): there the driver's whole torque acts on the rotor."""
+    gain = asset.__dict__["_qdd_flex"]["gain"]
+    rotors = asset.__dict__.get("_qdd_rotors")
+    if rotors:
+        gain = gain.clone()
+        for _, ids in rotors:
+            gain[:, ids] = 1.0
+    return gain
+
+
 class QddRealSkillReferenceAction(QddEncoderSignals, SkillReferenceJointPositionAction):
     """The skill's reference table + residual, with the encoder readings of the
     controller (QddEncoderSignals) kept for the observation. Like the controller since
@@ -10706,7 +10730,7 @@ class QddRealSkillReferenceAction(QddEncoderSignals, SkillReferenceJointPosition
         self._clamp_target()
         st = self._entity.__dict__.get("_qdd_flex")
         if st is not None:  # the torque feed-forward works against the same flex as kp
-            tau = self.ref_tau[i] * st["gain"][:, self._target_ids]
+            tau = self.ref_tau[i] * qdd_feed_forward_gain(self._entity)[:, self._target_ids]
             self._entity.set_joint_effort_target(tau, joint_ids=self._target_ids)
         self._fresh[:] = False
 

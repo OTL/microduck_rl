@@ -26,6 +26,7 @@ DIR = Path(__file__).parent / "qdd_biped"
 XML = DIR / "qdd_biped_v2.xml"
 ARMS_JSON = DIR / "v2_arms.json"
 JUMP_SPEC = "hop_v2"  # skills/hop_v2.json
+DANCE_SPEC = "dance"  # skills/dance.json, its table and its arms (scripts/qdd_v2_dance.py)
 HAS_JUMP = not V2 or (DIR / "skills" / f"{JUMP_SPEC}.json").exists()
 GETUP_DEMO_NPZ, GETUP_ROLL_NPZ, GETUP_STATES_NPZ = (DIR / f"getup_{n}_v2.npz" for n in ("demo", "roll", "states"))
 GETUP_FALLS_NPZ = DIR / "getup_falls_v2.npz"  # scripts/qdd_getup_states.py, what the search starts from

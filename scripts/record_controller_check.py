@@ -25,6 +25,7 @@ from mjlab_microduck.robot.qdd_v2 import TASK_SUFFIX
 from mjlab_microduck.tasks import qdd_biped_real as R
 from mjlab_microduck.tasks import qdd_biped_real_skills as S
 from mjlab_microduck.tasks import qdd_biped_stairs as T
+from mjlab_microduck.tasks.mdp import qdd_feed_forward_gain
 
 
 def policy_io(task: str) -> dict:
@@ -33,6 +34,8 @@ def policy_io(task: str) -> dict:
         return S.build_getup_real_policy_io()
     if task == S.JUMP_REAL_TASK_ID:
         return S.build_jump_real_policy_io()
+    if task == S.DANCE_REAL_TASK_ID:
+        return S.build_dance_real_policy_io()
     if task == T.TASK_ID:
         return T.build_stairs_policy_io()
     return R.build_real_policy_io(task)
@@ -102,7 +105,7 @@ def main() -> None:
         tau = data.joint_effort_target[0, ids]
         flex = term._entity.__dict__.get("_qdd_flex")
         if flex is not None:
-            tau = tau / flex["gain"][0, ids]
+            tau = tau / qdd_feed_forward_gain(term._entity)[0, ids]
         rec["target"] = row(data.joint_pos_target[0, ids] + data.encoder_bias[0, ids])
         rec["dq_target"] = row(data.joint_vel_target[0, ids])
         rec["tau_ff"] = row(tau)
@@ -119,7 +122,7 @@ def main() -> None:
         name = sess.get_inputs()[0].name
         policy = lambda x: sess.run(None, {name: x})[0]
     obs, _ = env.reset()
-    walk = base not in (S.GETUP_REAL_TASK_ID, S.JUMP_REAL_TASK_ID)
+    walk = base not in (S.GETUP_REAL_TASK_ID, S.JUMP_REAL_TASK_ID, S.DANCE_REAL_TASK_ID)
     if base == S.GETUP_REAL_TASK_ID:
         ev = env.event_manager.get_term_cfg("reset_getup").func
 

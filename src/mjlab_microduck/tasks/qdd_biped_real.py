@@ -337,15 +337,25 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, imu: bool) -> None:
         },
     )
     if qdd_v2.V2:
-        cfg.events["randomize_armature"].params.update(
-            operation="abs", distribution="log_uniform", ranges={rf".*_{j}": (lo if re.fullmatch(ROTORS, f"l_{j}") else lo / 1.15, 1.15 * hi) for j, (lo, hi) in qdd_v2.ARMATURE.items()}
-        )
+        _draw_armature(cfg)
     _rotors(cfg, play)
     cfg.events["encoder_bias"].params["bias_range"] = ENCODER_BIAS
     cfg.events["base_com"].params["ranges"] = TORSO_COM_RANGE
     import math
 
     cfg.events["randomize_mass_inertia"].params["alpha_range"] = tuple(math.log(x) / 2.0 for x in TORSO_MASS_RANGE)
+
+
+def _draw_armature(cfg: ManagerBasedRlEnvCfg) -> None:
+    """v2.0: the rotor inertias between the data sheet's and what others measured."""
+    cfg.events["randomize_armature"].params.update(
+        operation="abs",
+        distribution="log_uniform",
+        ranges={
+            rf".*_{j}": (lo if re.fullmatch(ROTORS, f"l_{j}") else lo / 1.15, 1.15 * hi)
+            for j, (lo, hi) in qdd_v2.ARMATURE.items()
+        },
+    )
 
 
 def _rotors(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:

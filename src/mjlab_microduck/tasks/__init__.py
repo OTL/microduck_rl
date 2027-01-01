@@ -859,10 +859,14 @@ from .qdd_biped_real_skills import (
     GETUP_ENTROPY_V2 as _GETUP_ENTROPY_V2,
     GETUP_GAMMA_V2 as _GETUP_GAMMA_V2,
     GETUP_INIT_STD_V2 as _GETUP_INIT_STD_V2,
+    DANCE_INIT_STD as _DANCE_INIT_STD,
+    DANCE_REAL_EXPERIMENT as _QDD_DANCE_REAL_EXPERIMENT,
+    DANCE_REAL_TASK_ID as _QDD_DANCE_REAL_TASK_ID,
     GETUP_REAL_EXPERIMENT as _QDD_GETUP_REAL_EXPERIMENT,
     GETUP_REAL_TASK_ID as _QDD_GETUP_REAL_TASK_ID,
     JUMP_REAL_EXPERIMENT as _QDD_JUMP_REAL_EXPERIMENT,
     JUMP_REAL_TASK_ID as _QDD_JUMP_REAL_TASK_ID,
+    make_qdd_biped_dance_real_env_cfg,
     make_qdd_biped_getup_real_env_cfg,
     make_qdd_biped_jump_real_env_cfg,
     real_skill_policy_io_onnx_metadata as _qdd_real_skill_policy_io_onnx_metadata,
@@ -895,15 +899,21 @@ class QddBipedGetupRealOnPolicyRunner(MicroduckOnPolicyRunner):
 class QddJumpRealOnPolicyRunner(QddSkillArmsOnPolicyRunner):
     """The jump policy_io (arm swing) with the assembled robot's gains."""
 
+    POLICY_IO_TASK = _QDD_JUMP_REAL_TASK_ID
+
     def save(self, path: str, infos=None):
         MicroduckOnPolicyRunner.save(self, path, infos)
         spec = self.env.unwrapped.command_manager.get_term("skill").spec
         _attach_onnx_metadata(
             self,
             path,
-            lambda: _qdd_real_skill_policy_io_onnx_metadata(_QDD_JUMP_REAL_TASK_ID, spec),
-            "policy_io (jump real)",
+            lambda: _qdd_real_skill_policy_io_onnx_metadata(self.POLICY_IO_TASK, spec),
+            "policy_io (skill real)",
         )
+
+
+class QddDanceRealOnPolicyRunner(QddJumpRealOnPolicyRunner):
+    POLICY_IO_TASK = _QDD_DANCE_REAL_TASK_ID
 
 
 if _qdd_v2.HAS_GETUP:
@@ -936,6 +946,21 @@ if _qdd_v2.HAS_JUMP:
         rl_cfg=_arms_rl(QddJumpRlCfg, experiment_name=_QDD_JUMP_REAL_EXPERIMENT, run_name=_QDD_JUMP_REAL_EXPERIMENT),
         runner_cls=QddJumpRealOnPolicyRunner,
     )
+if _qdd_v2.V2 and (_qdd_v2.DIR / "skills" / f"{_qdd_v2.DANCE_SPEC}.json").exists():
+    _dance_rl = _arms_rl(QddJumpRlCfg, experiment_name=_QDD_DANCE_REAL_EXPERIMENT, run_name=_QDD_DANCE_REAL_EXPERIMENT)
+    register_mjlab_task(
+        task_id=_QDD_DANCE_REAL_TASK_ID,
+        env_cfg=make_qdd_biped_dance_real_env_cfg(),
+        play_env_cfg=make_qdd_biped_dance_real_env_cfg(play=True),
+        rl_cfg=replace(
+            _dance_rl,
+            actor=replace(
+                _dance_rl.actor, distribution_cfg={**_dance_rl.actor.distribution_cfg, "init_std": _DANCE_INIT_STD}
+            ),
+            algorithm=replace(_dance_rl.algorithm, gamma=0.99),  # a 50 Hz policy
+        ),
+        runner_cls=QddDanceRealOnPolicyRunner,
+    )
 
 # mochi v2.0 (robot/qdd_v2.py): the same tasks on the v2.0 body under their own ids. They exist only while the
 # switch is on, which an id ending in "-MochiV2" on the command line does.
@@ -950,6 +975,7 @@ if _qdd_v2.V2:
         RUN_REAL_IMU_TASK_ID,
         _QDD_GETUP_REAL_TASK_ID,
         _QDD_JUMP_REAL_TASK_ID,
+        _QDD_DANCE_REAL_TASK_ID,
         *_QDD_QUIET_TASK_IDS,
         _stairs.TASK_ID,
     ):

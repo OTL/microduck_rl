@@ -13,6 +13,7 @@ got the speed without the winding of the flex and shook at 25 Hz on the controll
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -66,6 +67,12 @@ def main() -> None:
     for j, name in enumerate(order):
         if name.endswith("elbow"):  # off its lower limit (0), where the get-up stands
             default[:, j] = default[:, j].clamp(min=0.3)
+    # The robo half hangs in the walking pose. A skill's own pose may have the knees more bent: less inertia around the hip
+    # roll, and its swing at 3.7 Hz came out 1.3x smaller than the controller's (dance, 2027-01-01).
+    for pattern, off in (getattr(cfg.commands.get("skill"), "start_pose_offset", None) or {}).items():
+        for j, name in enumerate(order):
+            if re.fullmatch(pattern, name):
+                default[:, j] += off
     root = torch.zeros(a.num_envs, 13)
     root[:, :3] = env.scene.env_origins + torch.tensor([0.0, 0.0, 0.8])
     root[:, 3] = 1.0

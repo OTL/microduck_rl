@@ -46,6 +46,8 @@ from mjlab_microduck.tasks.qdd_biped_velocity_env_cfg import NUM_STEPS_PER_ENV
 GETUP_REAL_TASK_ID = "Mjlab-Getup-Chain-QddBipedArmsReal"
 JUMP_REAL_TASK_ID = "Mjlab-Skill-Hop-ArmSwing-QddBipedArmsReal"
 GETUP_REAL_EXPERIMENT = "qdd_getup_real"
+DANCE_REAL_TASK_ID = "Mjlab-Skill-Dance-QddBipedArmsReal"  # v2.0 only
+DANCE_REAL_EXPERIMENT = "qdd_dance_real"
 JUMP_REAL_EXPERIMENT = "qdd_jump_real"
 
 # Target -> motor, measured as target -> encoder reading with scripts/joint_response.py against the robo
@@ -79,6 +81,19 @@ ARM_LOWER = {r".*_shoulder_pitch": R.SHOULDER_FORWARD, r".*_elbow": 0.0}  # rad
 ARM_LOWER_FAULT_MARGIN = 0.2  # rad (robot.toml limit_fault_margin)
 ARM_LOWER_FAULT_FROM_IT = 500  # iterations: only the cost before
 ARM_LOWER_WEIGHT = -5.0
+# The dance (v2.0, 2027-01-01): both soles on the floor, scripts/qdd_v2_dance.py. Alone its table falls in 3 of 4 simulated
+# robots, so the policy is there for the balance; the arms are half of the show and are tracked closer than the jump's.
+DANCE_ARM_STD = 0.25  # rad
+DANCE_ARM_WEIGHT = 3.0
+DANCE_INIT_STD = 0.2
+# CAN delay per joint. With exactly the robot of robo's flex A and B (joint_response.py against response_check.py), the
+# walking tasks' delays left hip pitch and knee 5 ms (and hip roll) ahead of the controller (they were matched at 5 ms
+# steps, here 2.5 ms), and the jump's 5 - 15 ms left the arms 9 ms behind; the ankle needs both ends.
+DANCE_DELAY_S = {
+    "hip_roll": (0.005, 0.01), "hip_pitch": (0.005, 0.01), "knee": (0.005, 0.01), "hip_yaw": (0.0, 0.005),
+    "ankle_pitch": (0.0, 0.015), "shoulder_pitch": (0.0, 0.005), "elbow": (0.0, 0.005),
+}  # fmt: skip
+DANCE_PUSH_INTERVAL_S = (3.0, 6.0)
 GETUP_EPISODE_S = 12.0  # roll 4-5 s + get-up 3.5 s, then standing
 GETUP_KIND_PROBS = {"push": 0.2, "stride": 0.2, "drop": 0.2, "crouch": 0.1, "path": 0.3}
 LEG_MASS_RANGE = (0.95, 1.1)  # thigh and shank around R.LEG_INERTIALS: printed parts, screws, spare wire
@@ -234,6 +249,75 @@ def make_qdd_biped_jump_real_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg
     return cfg
 
 
+def make_qdd_biped_dance_real_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    """A skill without a flight on a reference table: the legs' table and the arms' keys plus a residual."""
+    from mjlab_microduck.tasks.qdd_biped_skill_env_cfg import make_qdd_biped_skill_env_cfg
+
+    assert rc.V2
+    cfg = A.add_arms_to_env_cfg(make_qdd_biped_skill_env_cfg(rc.qdd_v2.DANCE_SPEC, play=play), policy_arms=True)
+    A._set_arm_home(cfg)
+    _real_robot(cfg, play)
+    robot = cfg.scene.entities["robot"]  # the walking tasks' softer hips, and the rotors swing behind the flex
+    dt = cfg.sim.mujoco.timestep
+    acts = []
+    for a in robot.articulation.actuators:
+        name = a.target_names_expr[0]
+        delay = DANCE_DELAY_S[name.split("_", 1)[1]]
+        lo, hi = (int(round(s / dt)) for s in ((sum(delay) / 2,) * 2 if play else delay))
+        acts.append(replace(a, stiffness=R._walk_kp(name, a.stiffness), delay_min_lag=lo, delay_max_lag=hi))
+    robot.articulation = replace(robot.articulation, actuators=tuple(acts))
+    if not play:
+        R._draw_armature(cfg)
+    R._rotors(cfg, play)
+    _real_signals(cfg, microduck_mdp.QddRealSkillReferenceActionCfg)
+    act = cfg.actions["joint_pos"]
+    act.residual_ramp = True
+    act.entry_fade_s = JUMP_ENTRY_FADE_S
+    act.extra_keys = dance_arm_keys()
+    _filtered_gravity(cfg, play)
+    sk = cfg.commands["skill"]
+    sk.start_pose_offset = dict(JUMP_START_OFFSET)
+    sk.leg_segment_m = 0.5 * (rc.qdd_v2.THIGH + rc.qdd_v2.SHANK)
+    sk.rsi_action_name = "joint_pos"
+    if play:
+        cfg.viewer.azimuth = 150.0  # from the front: the arms and the twist show
+        (sk.start_pose_scale, sk.start_pose_noise) = ((1.0, 1.0), 0.0)
+    else:
+        cfg.events["push_robot"].interval_range_s = DANCE_PUSH_INTERVAL_S
+        cfg.terminations["bus_overcurrent"].params["limit_a"] = A.GETUP_BUS_LIMIT_A
+    cfg.rewards["balance"].params["command_name"] = "skill"
+    cfg.rewards["action_rate_l2"].weight *= JUMP_ACTION_RATE_SCALE
+    cfg.rewards["arm_swing"] = RewardTermCfg(
+        func=microduck_mdp.skill_extra_ref_tracking,
+        weight=DANCE_ARM_WEIGHT,
+        params={"std": DANCE_ARM_STD, "joint_names": tuple(rc.QDD_ARM_JOINT_NAMES)},
+    )
+    return cfg
+
+
+def dance_arm_keys() -> dict:
+    """joint -> ((t_s, rad), ...) of the dance"""
+    d = json.loads((rc.qdd_v2.DIR / "skills" / f"{rc.qdd_v2.DANCE_SPEC}_arms.json").read_text())
+    return {n: tuple((float(t), float(q)) for t, q in ks) for n, ks in d["keys"].items()}
+
+
+def build_dance_real_policy_io(spec: dict | None = None) -> dict:
+    from mjlab_microduck.tasks import qdd_skill
+    from mjlab_microduck.tasks.qdd_biped_skill_env_cfg import build_skill_policy_io
+
+    spec = spec or qdd_skill.load_spec(rc.qdd_v2.DANCE_SPEC)
+    io = A.extend_policy_io_with_arms(build_skill_policy_io(spec), DANCE_REAL_TASK_ID, A._arm_walk_default())
+    io = R.set_real_actuators(io)
+    acts = io["actuators"]
+    acts["kp_nm_per_rad"] = [R._walk_kp(n, kp) for n, kp in zip(acts["joint_order"], acts["kp_nm_per_rad"])]
+    io["arm_swing"] = {
+        "keys": {n: [list(k) for k in ks] for n, ks in dance_arm_keys().items()},
+        "rule": "as the jump's: smoothstep from key to key, the velocity target its derivative, plus action_scale * "
+        "residual_scale(t) * action",
+    }
+    return io
+
+
 def build_getup_real_policy_io() -> dict:
     io = R.set_real_actuators(A.build_getup_chain_arms_policy_io())
     io["task"] = GETUP_REAL_TASK_ID
@@ -277,7 +361,10 @@ def build_jump_real_policy_io(spec: dict | None = None) -> dict:
 def real_skill_policy_io_onnx_metadata(task: str, spec: dict | None = None) -> dict[str, str]:
     import hashlib
 
-    io = build_getup_real_policy_io() if task == GETUP_REAL_TASK_ID else build_jump_real_policy_io(spec)
+    if task == GETUP_REAL_TASK_ID:
+        io = build_getup_real_policy_io()
+    else:
+        io = (build_dance_real_policy_io if task == DANCE_REAL_TASK_ID else build_jump_real_policy_io)(spec)
     text = json.dumps(io, indent=2) + "\n"
     out = {"policy_io": text, "policy_io_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
     if spec is not None and "_text" in spec:
