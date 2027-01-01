@@ -33,6 +33,7 @@ The actor's 53 inputs and 14 outputs are unchanged: the controller runs it like 
 from __future__ import annotations
 
 import math
+import re
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
@@ -111,6 +112,19 @@ if qdd_v2.V2:  # nothing is measured yet: v1.1's flex and delays scaled up, wide
     # the driver's own delay (2.25 ms) takes kp x delay from the damping: a quarter at the hips, half at the arms
     KD_RANGE = WALK_KD_RANGE = (0.4, 1.1)
     IMU_FLEX_STIFFNESS_RANGE = FLEX_STIFFNESS_RANGE  # the Imu tasks are the ones that match the controller
+# v2.0: joints whose rotor is a body of its own (not the feet: links too light for it at 5 ms). Hip roll AND hip yaw: on
+# the controller run 9 shook at 8 rad/s with both rotors heavy, at 1.2 with a light one at the yaw (2027-01-01).
+ROTORS = r".*_(hip_roll|hip_yaw|hip_pitch|knee)"
+ROTOR_LIGHT_LINKS = {"hip_yaw": (0.004, 300.0)}  # kg m2 of the rotor stay on the link, flex up to this [Nm/rad]
+# Within these ranges no joint hums by itself (tests/test_qdd_rotor.py): a light rotor on a stiffer leg (from 500 Nm/rad)
+# with a longer delay does, here as in robo sim_bridge/tools/gain_margin.py, and the run would be lost to it.
+ROTOR_KD_RANGE = (0.85, 1.05)
+ROTOR_FLEX = (185.0, 400.0)  # Nm/rad; robo walk_directions.py: 210 and 400
+ROTOR_FLEX_DAMPING = (0.05, 0.1)  # Nm s/rad
+ROTOR_DELAY_S = (0.0018, 0.0024)  # inside the driver: v1.1 2.3 ms measured, RobStride 1.3 - 2 by others
+# CAN delay, 5 ms steps, at most. The driver's delay is in the rotor model, which adds another 3 ms at 200 Hz steps, most
+# at the hip roll (softest): scripts/joint_response.py had it 6 - 11 ms behind the controller with the other joints' 0 - 3.
+ROTOR_COMMAND_DELAY_STEPS = {"hip_roll": 0, "hip_yaw": 1, "hip_pitch": 1, "knee": 1}
 TORSO_COM_RANGE = {0: (-0.025, 0.025), 1: (-0.015, 0.015), 2: (-0.02, 0.03)}  # m
 
 # --- Commands ---
@@ -262,6 +276,10 @@ def _walk_kp(name: str, kp: float) -> float:
     return next((v for j, v in soft.items() if name.endswith(j)), kp)
 
 
+def _rotor_delay(joints: str, default: int) -> int:
+    return ROTOR_COMMAND_DELAY_STEPS.get(joints.split("_", 1)[1], default) if qdd_v2.V2 else default
+
+
 def _leg_gains(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
     """The robot's kd and delays on the legs, before add_arms_to_env_cfg copies them."""
     robot = cfg.scene.entities["robot"]
@@ -272,8 +290,8 @@ def _leg_gains(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
             a,
             stiffness=_walk_kp(a.target_names_expr[0], a.stiffness),
             damping=a.damping if qdd_v2.V2 else ANKLE_KD if a.motor == rc.ANKLE_MOTOR else LEG_KD,
-            delay_min_lag=lo,
-            delay_max_lag=hi,
+            delay_min_lag=min(lo, _rotor_delay(a.target_names_expr[0], lo)),
+            delay_max_lag=min(hi, _rotor_delay(a.target_names_expr[0], hi)),
         )
         for a in A._envelope_like(robot.articulation.actuators)
     )
@@ -284,7 +302,7 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, imu: bool) -> None:
     robot = cfg.scene.entities["robot"]
     robot.spec_fn = partial(_real_spec, robot.spec_fn)
     acts = robot.articulation.actuators
-    robot.articulation = replace(robot.articulation, actuators=acts[:-1] + (replace(acts[-1], stiffness=ARM_KP),))
+    robot.articulation = replace(robot.articulation, actuators=acts[:-1] + (replace(acts[-1], stiffness=ARM_KP, delay_max_lag=max(a.delay_max_lag for a in acts)),))
 
     # kp in series with the flex replaces the plain gain scaling; kd is joint damping here
     cfg.events.pop("randomize_pd_gains", None)
@@ -307,6 +325,7 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, imu: bool) -> None:
         func=microduck_mdp.qdd_install_bus_limiter, mode="startup", params={"limit_a": BUS_LIMIT_A}
     )
     if play:
+        _rotors(cfg, play)
         return
     cfg.events["randomize_kd"] = EventTermCfg(
         func=dr.joint_damping,
@@ -319,13 +338,34 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, imu: bool) -> None:
     )
     if qdd_v2.V2:
         cfg.events["randomize_armature"].params.update(
-            operation="abs", distribution="log_uniform", ranges={rf".*_{j}": (lo / 1.15, 1.15 * hi) for j, (lo, hi) in qdd_v2.ARMATURE.items()}
+            operation="abs", distribution="log_uniform", ranges={rf".*_{j}": (lo if re.fullmatch(ROTORS, f"l_{j}") else lo / 1.15, 1.15 * hi) for j, (lo, hi) in qdd_v2.ARMATURE.items()}
         )
+    _rotors(cfg, play)
     cfg.events["encoder_bias"].params["bias_range"] = ENCODER_BIAS
     cfg.events["base_com"].params["ranges"] = TORSO_COM_RANGE
     import math
 
     cfg.events["randomize_mass_inertia"].params["alpha_range"] = tuple(math.log(x) / 2.0 for x in TORSO_MASS_RANGE)
+
+
+def _rotors(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
+    """v2.0: the big rotors swing against the flex of the leg, and the walking policy sees it (RotorOnFlex)."""
+    if not (qdd_v2.V2 and ROTORS):
+        return
+    cfg.events["randomize_rotor"] = EventTermCfg(
+        func=microduck_mdp.randomize_qdd_rotor,
+        mode="reset",
+        params=dict(
+            joints=ROTORS,
+            kd={j: v[3] for j, v in qdd_v2.JOINTS.items()},
+            kd_range=(1.0, 1.0) if play else ROTOR_KD_RANGE,
+            stiffness_range=(300.0, 300.0) if play else ROTOR_FLEX,
+            flex_damping_range=(0.065, 0.065) if play else ROTOR_FLEX_DAMPING,
+            delay_s_range=(0.00225, 0.00225) if play else ROTOR_DELAY_S,
+            joint_damping=rc.ARM_JOINT_DAMPING,
+            light_links=ROTOR_LIGHT_LINKS,
+        ),
+    )
 
 
 def _real_signals(cfg: ManagerBasedRlEnvCfg, play: bool, imu: bool) -> None:

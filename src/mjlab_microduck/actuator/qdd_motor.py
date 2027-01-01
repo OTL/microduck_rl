@@ -104,6 +104,68 @@ def motoring_limit(motor: str, w: torch.Tensor, v_bus: torch.Tensor) -> torch.Te
     raise ValueError(f"unknown motor {motor!r}")
 
 
+class RotorOnFlex:
+    """Some joints of an actuator with the rotor as a body of its own, which drives the link through the flex of the gear
+    and the leg (robo sim_bridge/bridge.py --flex does the same with a second hinge).
+
+    The softer gain of ``randomize_qdd_flex_gains`` leaves out that the rotor swings against the flex. With a heavy rotor
+    the hip roll of v2.0 does so at 16 Hz, and the walking policies of stairs run 9 fed that swing on the controller, up
+    to 9 rad/s, while nothing was seen here (robo docs/lessons.md L288, 2027-01-01).
+
+    Integrated in ``H`` s steps inside the physics step: flex and its damping exactly, the driver's torque held over the
+    step and ``delay`` s old. The link moves on at its speed and gets the mean torque of the flex, so the joint must not
+    carry the rotor's inertia or the driver's kd any more (tasks/mdp.randomize_qdd_rotor). Not for links that are light
+    next to the flex (feet, hip yaw): the torque on the link is explicit."""
+
+    H = 1e-3
+    OLD = 4  # steps of the driver's torque kept
+
+    def __init__(self, n: int, cols: torch.Tensor, dt: float):
+        dev = cols.device
+        self.cols, self.dt, self.n_sub = cols, dt, max(1, round(dt / self.H))
+        shape = (n, len(cols))
+        self.inertia, self.kp, self.kd, self.k = (torch.ones(shape, device=dev) for _ in range(4))
+        self.pos, self.vel = torch.zeros(shape, device=dev), torch.zeros(shape, device=dev)
+        self.a = torch.zeros(*shape, 2, 2, device=dev)
+        self.old = torch.zeros(self.OLD, *shape, device=dev)  # the driver's torques, the last one first
+        self.delay = torch.zeros(n, 1, device=dev)  # in steps
+        self.fresh = torch.ones(n, 1, dtype=torch.bool, device=dev)
+
+    def set(self, ids, inertia, kp, kd, k, c, delay_s) -> None:
+        self.inertia[ids], self.kp[ids], self.kd[ids], self.k[ids] = inertia, kp, kd, k
+        m = torch.zeros(*inertia.shape, 2, 2, device=inertia.device)
+        m[..., 0, 1], m[..., 1, 0], m[..., 1, 1] = 1.0, -k / inertia, -c / inertia
+        self.a[ids] = torch.linalg.matrix_exp(m * (self.dt / self.n_sub))
+        # holding a torque over a step is half a step of delay
+        self.delay[ids] = (delay_s / (self.dt / self.n_sub) - 0.5).clamp(0.0, self.OLD - 1.0)
+        self.fresh[ids] = True
+
+    def step(self, act: "QddMotorActuator", cmd: ActuatorCmd) -> torch.Tensor:
+        """Torque on the link, mean over the coming physics step."""
+        c, h = self.cols, self.dt / self.n_sub
+        q, v, goal, ff = cmd.pos[:, c], cmd.vel[:, c], cmd.position_target[:, c], cmd.effort_target[:, c]
+        self.pos = torch.where(self.fresh, q, self.pos)
+        self.vel = torch.where(self.fresh, v, self.vel)
+        full = cmd.vel.clone()
+        full[:, c] = self.vel
+        lo, hi = (x[:, c] for x in act.available(full, full))
+        k0 = self.delay.long().clamp(max=self.OLD - 2)
+        frac, k0 = self.delay - k0, k0.expand(-1, len(c))[None]
+        total = torch.zeros_like(q)
+        for _ in range(self.n_sub):
+            new = torch.clamp(self.kp * (goal - self.pos) - self.kd * self.vel + ff, min=lo, max=hi)
+            self.old = torch.where(self.fresh, new, torch.cat((new[None], self.old[:-1])))
+            tau = (1.0 - frac) * self.old.gather(0, k0)[0] + frac * self.old.gather(0, k0 + 1)[0]
+            y, dy, rest = self.pos - q, self.vel - v, tau / self.k
+            y1 = rest + self.a[..., 0, 0] * (y - rest) + self.a[..., 0, 1] * dy
+            dy1 = self.a[..., 1, 0] * (y - rest) + self.a[..., 1, 1] * dy
+            total = total + tau * h - self.inertia * (dy1 - dy)
+            q = q + v * h
+            self.pos, self.vel = y1 + q, dy1 + v
+            self.fresh[:] = False
+        return total / self.dt
+
+
 @dataclass(kw_only=True)
 class QddMotorActuatorCfg(IdealPdActuatorCfg):
     """Explicit PD + torque-speed envelope. ``effort_limit`` = driver clamp t_lim."""
@@ -121,6 +183,7 @@ class QddMotorActuator(IdealPdActuator[QddMotorActuatorCfg]):
         self.v_bus: torch.Tensor | None = None  # [B, 1]
         self.strength: torch.Tensor | None = None  # [B, 1]
         self._vel: torch.Tensor | None = None
+        self.rotor: RotorOnFlex | None = None
 
     def initialize(self, mj_model: mujoco.MjModel, model: mjwarp.Model, data: mjwarp.Data, device: str) -> None:
         super().initialize(mj_model, model, data, device)
@@ -145,7 +208,10 @@ class QddMotorActuator(IdealPdActuator[QddMotorActuatorCfg]):
     def compute(self, cmd: ActuatorCmd) -> torch.Tensor:
         assert self._vel is not None
         self._vel[:] = cmd.vel
-        return super().compute(cmd)
+        tau = super().compute(cmd)
+        if self.rotor is not None:
+            tau[:, self.rotor.cols] = self.rotor.step(self, cmd)
+        return tau
 
     def available(self, effort: torch.Tensor, vel: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(lo, hi) torque bounds at joint speed vel (per env / joint)."""

@@ -10328,6 +10328,71 @@ def randomize_qdd_flex_gains(
             act.damping[env_ids] = act.default_damping[env_ids] * uni(kd_range, kp.shape[1]) * gain
 
 
+@requires_model_fields("dof_armature", "dof_damping")
+def randomize_qdd_rotor(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor | None,
+    joints: str,
+    kd: dict[str, float],
+    kd_range: tuple[float, float],
+    stiffness_range: tuple[float, float],
+    flex_damping_range: tuple[float, float],
+    delay_s_range: tuple[float, float],
+    joint_damping: float,
+    light_links: dict[str, tuple[float, float]] | None = None,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> None:
+    """RESET EVENT, after randomize_qdd_flex_gains, the armature and the kd: the rotors of
+    ``joints`` become bodies of their own (actuator/qdd_motor.py RotorOnFlex). ``kd``: joint name without its side ->
+    the driver's kd; ``joint_damping``: what stays in the joint. ``stiffness_range``: of their flex [Nm/rad], log-uniform.
+    ``light_links``: joint -> (rotor inertia left on the link and least of the rest, stiffest flex), for links so light
+    that the torque of the flex, explicit at 5 ms, would blow up. The other joints keep the softer gain."""
+    from mjlab_microduck.actuator.qdd_motor import QddMotorActuator, RotorOnFlex
+
+    asset: Entity = env.scene[asset_cfg.name]
+    dev = env.device
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=dev)
+    flex, n = asset.__dict__["_qdd_flex"], len(env_ids)
+    field = env.sim.model
+
+    def uni(lo_hi, cols):
+        return torch.empty(n, cols, device=dev).uniform_(*lo_hi)
+
+    for act in asset.actuators:
+        if not isinstance(act, QddMotorActuator):
+            continue
+        cols = [i for i, name in enumerate(act.target_names) if re.fullmatch(joints, name)]
+        if not cols:
+            continue
+        ids = act.target_ids[cols]
+        dof = asset.indexing.joint_v_adr[ids]
+        names = [act.target_names[i].split("_", 1)[1] for i in cols]
+        light = [(light_links or {}).get(j, (None, stiffness_range[1])) for j in names]
+        if act.rotor is None:
+            act.rotor = RotorOnFlex(env.num_envs, torch.tensor(cols, device=dev), env.physics_dt)
+            act.rotor_inertia = field.dof_armature[:, dof].clone()
+            asset.__dict__.setdefault("_qdd_rotors", []).append((act.rotor, ids))
+        at = (env_ids[:, None], dof)
+        on_link = torch.tensor([x or 1.0e-4 for x, _ in light], device=dev, dtype=field.dof_armature.dtype)
+        # the armature event, if there is one, has drawn a new inertia in this reset: not what was left here the last time
+        drawn = field.dof_armature[at]
+        act.rotor_inertia[env_ids] = torch.where(drawn == on_link, act.rotor_inertia[env_ids], drawn)
+        field.dof_armature[at] = on_link.expand(n, -1)
+        field.dof_damping[at] = joint_damping
+        own = torch.tensor([x or 0.0 for x, _ in light], device=dev)
+        inertia = torch.maximum(act.rotor_inertia[env_ids] - own, own)
+        kp = act.stiffness[env_ids][:, cols] / flex["gain"][env_ids[:, None], ids]
+        lo, hi = math.log(stiffness_range[0]), torch.tensor([math.log(x) for _, x in light], device=dev)
+        k = torch.exp(lo + (hi - lo) * torch.rand(n, len(cols), device=dev))
+        flex["k"][env_ids[:, None], ids] = k
+        nominal = torch.tensor([kd[j] for j in names], device=dev)
+        act.rotor.set(
+            env_ids, inertia, kp, nominal * uni(kd_range, len(cols)), k,
+            uni(flex_damping_range, 1), uni(delay_s_range, 1),
+        )
+
+
 class QddEncoderSignals:
     """What the robot controller reads from the joints, for a joint action: the encoder
     sits on the motor side of the flex (randomize_qdd_flex_gains), the last reading is one
@@ -10405,7 +10470,10 @@ def qdd_encoder_joint_pos(asset: Entity) -> torch.Tensor:
     if st is None:
         return q
     tau = torch.nan_to_num(asset.data.qfrc_actuator)
-    return q + tau / st["k"] + st["play"] * torch.tanh(tau / 0.15)
+    flex = tau / st["k"]
+    for rotor, ids in asset.__dict__.get("_qdd_rotors", ()):  # the rotor itself, not the torque at rest
+        flex[:, ids] = torch.where(rotor.fresh, flex[:, ids], rotor.pos - asset.data.joint_pos[:, ids])
+    return q + flex + st["play"] * torch.tanh(tau / 0.15)
 
 
 class QddRealJointPositionAction(BusTrackingJointPositionAction):

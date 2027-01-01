@@ -63,6 +63,10 @@ def main() -> None:
                 t.params["max_angle_deg"] = 0.0
     if "floor_map" in cfg.observations["actor"].terms:  # the replay has no camera: both sides feed the flat floor
         cfg.observations["actor"].terms["floor_map"].params["blind_share"] = 1.0
+        ground = load_env_cfg(a.task).scene.terrain.terrain_generator.sub_terrains
+        gen = cfg.scene.terrain.terrain_generator  # and walk on it, not on the stairs of the play env
+        gen.sub_terrains = {k: v for k, v in ground.items() if "flat" in k}
+        cfg.events.pop("next_place", None)
     cfg.scene.num_envs = 1
     if getattr(cfg.commands.get("twist"), "schedule", None):
         cfg.commands["twist"].schedule = ()
@@ -102,6 +106,8 @@ def main() -> None:
         rec["target"] = row(data.joint_pos_target[0, ids] + data.encoder_bias[0, ids])
         rec["dq_target"] = row(data.joint_vel_target[0, ids])
         rec["tau_ff"] = row(tau)
+        if "floor_map" in cfg.observations["actor"].terms:  # which foot carries the robot: the floor map asks the legs
+            rec["tau"] = row(data.qfrc_actuator[0, ids])
         sub.append(rec)
 
     term.apply_actions = apply_actions
