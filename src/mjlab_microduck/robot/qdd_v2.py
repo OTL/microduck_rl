@@ -62,18 +62,19 @@ ANKLE_RATIO = 1.47  # ankle torque / motor torque (crank 34 mm, lever 50 mm)
 # kd: a delayed speed term shakes the rotor J against the flex K of the leg when w x delay passes about pi / 2 at
 # the w where J w^2 - K - kp = kd w (v1.1 hummed, robo L164 / L170; the v2.0 hip roll with kd 0.9 in the sim).
 # 2027-01-01: 2.25 ms inside the driver, as measured on v1.1's motors (1.5 ms assumed before: with 2.25 the hip roll of
-# every walking policy shook before the first step). Softer hips for it: hip roll / yaw were 80 / 60 and 0.4, hip
-# pitch kd 2.5, arms kd 0.2. robo's robot.toml has the same numbers as limits (kp_max, kd_max).
+# every walking policy shook before the first step). For it: hip pitch kd 1.0 (2.5), arms 0.1 (0.2), and the walking
+# tasks have softer hips (WALK_KP). robo's robot.toml has the same numbers as limits (walk_kp_max, kd_max).
 # joint -> (motor, gear between motor and joint, kp, kd, peak torque at the joint)
 JOINTS = {
     "hip_pitch": ("rs02", 1.0, 100.0, 1.0, 17.0),
-    "hip_roll": ("rs00", 1.0, 50.0, 0.5, 14.0),
-    "hip_yaw": ("rs00", 1.0, 50.0, 0.5, 14.0),
+    "hip_roll": ("rs00", 1.0, 80.0, 0.5, 14.0),
+    "hip_yaw": ("rs00", 1.0, 60.0, 0.5, 14.0),
     "knee": ("rs06", 1.0, 120.0, 3.0, 36.0),
     "ankle_pitch": ("rs00", ANKLE_RATIO, 50.0, 1.0, 14.0 * ANKLE_RATIO),
     "shoulder_pitch": ("el05", 1.0, 25.0, 0.1, 6.0),
     "elbow": ("el05", 1.0, 25.0, 0.1, 6.0),
 }
+WALK_KP = {"hip_roll": 50.0, "hip_yaw": 50.0}  # only walking: the roll of the get-up needs the 80
 ANKLE_RATED_NM = 5.0 * ANKLE_RATIO
 
 V_NOMINAL = 43.0

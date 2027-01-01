@@ -256,6 +256,12 @@ def _real_spec(inner, arm_joint_kd: float = ARM_KD, free_arms: bool = False):
     return spec
 
 
+def _walk_kp(name: str, kp: float) -> float:
+    """kp of a joint (or of an actuator's pattern) in the walking tasks."""
+    soft = qdd_v2.WALK_KP if qdd_v2.V2 else {}
+    return next((v for j, v in soft.items() if name.endswith(j)), kp)
+
+
 def _leg_gains(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
     """The robot's kd and delays on the legs, before add_arms_to_env_cfg copies them."""
     robot = cfg.scene.entities["robot"]
@@ -264,6 +270,7 @@ def _leg_gains(cfg: ManagerBasedRlEnvCfg, play: bool) -> None:
     acts = tuple(
         replace(
             a,
+            stiffness=_walk_kp(a.target_names_expr[0], a.stiffness),
             damping=a.damping if qdd_v2.V2 else ANKLE_KD if a.motor == rc.ANKLE_MOTOR else LEG_KD,
             delay_min_lag=lo,
             delay_max_lag=hi,
@@ -537,7 +544,10 @@ def make_qdd_biped_run_real_imu_env_cfg(play: bool = False) -> ManagerBasedRlEnv
 
 def build_real_policy_io(task: str) -> dict:
     """The arms walking contract with the gains and joint ranges trained here."""
-    return set_real_actuators(A.build_walking_arms_policy_io(task))
+    io = set_real_actuators(A.build_walking_arms_policy_io(task))
+    acts = io["actuators"]
+    acts["kp_nm_per_rad"] = [_walk_kp(n, kp) for n, kp in zip(acts["joint_order"], acts["kp_nm_per_rad"])]
+    return io
 
 
 def set_real_actuators(io: dict) -> dict:
