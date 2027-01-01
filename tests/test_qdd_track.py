@@ -71,7 +71,7 @@ def test_track_task():
 
 
 def test_the_skill_files_are_in_git():
-    """*.npz is ignored here: a motion that only exists on this disk passes every other check (robo L302)"""
+    """*.npz is ignored here: a motion that only exists on this disk passes every other check (robo L305)"""
     import pytest
 
     d = os.path.join(os.path.dirname(__file__), "../src/mjlab_microduck/robot/qdd_biped/skills")
