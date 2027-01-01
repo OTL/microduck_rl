@@ -108,8 +108,8 @@ if qdd_v2.V2:  # nothing is measured yet: v1.1's flex and delays scaled up, wide
     FLEX_STIFFNESS_RANGE = (200.0, 1000.0)
     # from one step less than v1.1: the light joints (hip yaw, elbow) of the controller were 3 - 6 ms ahead of the training
     COMMAND_DELAY_STEPS = (0, 3)
-    # the driver's own delay (0.75 - 1.5 ms assumed) takes kp x delay from the damping: a quarter at the light joints
-    KD_RANGE = WALK_KD_RANGE = (0.5, 1.1)
+    # the driver's own delay (2.25 ms) takes kp x delay from the damping: a quarter at the hips, half at the arms
+    KD_RANGE = WALK_KD_RANGE = (0.4, 1.1)
     IMU_FLEX_STIFFNESS_RANGE = FLEX_STIFFNESS_RANGE  # the Imu tasks are the ones that match the controller
 TORSO_COM_RANGE = {0: (-0.025, 0.025), 1: (-0.015, 0.015), 2: (-0.02, 0.03)}  # m
 
@@ -213,7 +213,9 @@ def _real_spec(inner, arm_joint_kd: float = ARM_KD, free_arms: bool = False):
     ``arm_joint_kd``: 0 for the tasks whose arm kd is in the explicit PD. ``free_arms``:
     no simulated stop at the arms' lower limits (ARM_FREE_RANGE)."""
     spec = inner()
-    if qdd_v2.V2:  # the XML is the design itself; only the arms' kd moves here
+    if qdd_v2.V2:  # the XML is the design itself; only the arms' kd and the rotors move here
+        for n in rc.QDD_ARMS_JOINT_NAMES:
+            spec.joint(n).armature = qdd_v2.armature(n)
         for n in rc.QDD_ARM_JOINT_NAMES:
             j = spec.joint(n)
             d = list(j.damping)
@@ -308,6 +310,10 @@ def _real_robot(cfg: ManagerBasedRlEnvCfg, play: bool, imu: bool) -> None:
             "ranges": WALK_KD_RANGE,
         },
     )
+    if qdd_v2.V2:
+        cfg.events["randomize_armature"].params.update(
+            operation="abs", distribution="log_uniform", ranges={rf".*_{j}": (lo / 1.15, 1.15 * hi) for j, (lo, hi) in qdd_v2.ARMATURE.items()}
+        )
     cfg.events["encoder_bias"].params["bias_range"] = ENCODER_BIAS
     cfg.events["base_com"].params["ranges"] = TORSO_COM_RANGE
     import math

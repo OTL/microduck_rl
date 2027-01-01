@@ -72,6 +72,7 @@ TORSO_LOW = 0.33  # m above the LOWER sole
 
 EDGE_WEIGHT = -1.5
 STUMBLE_WEIGHT = -1.0
+TOO_FAST_WEIGHT, TOO_FAST = -8.0, dict(factor=1.15, margin=0.02)  # from the ninth run on: 0.55 m/s at 0.4 costs 0.56
 HEADING_WEIGHT = -4.0  # 0.5 points a step at 30 deg off, 2 at 60 (from the fourth run on)
 POSE_STD = {r".*hip_pitch.*": 0.8, r".*knee.*": 0.8, r".*ankle.*": 0.45}
 # From the seventh run on: standing still with a command ends the episode after 3.2 s, like a fall
@@ -260,6 +261,7 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     r["quiet_descent"].params |= {"step_sensor_name": "step_scan", "step_share": QUIET_STEP_SHARE, "cap": QUIET_CAP}
     if not play:
         r["heading_off"] = RewardTermCfg(func=microduck_mdp.qdd_heading_off, weight=HEADING_WEIGHT)
+        r["too_fast"] = RewardTermCfg(func=microduck_mdp.qdd_too_fast, weight=TOO_FAST_WEIGHT, params=TOO_FAST)
     if play:
         twist = {**vars(cfg.commands["twist"]), "schedule": PLAY_SCHEDULE, "schedule_period_s": 20.0}
         cfg.commands["twist"] = microduck_mdp.SteeredScheduleCommandCfg(**twist)

@@ -51,6 +51,14 @@ follow = env.reward_manager.get_term_cfg("follow_lin").func
 follow.v[j] = torch.tensor([float(t.asked[j, 0]), 0.0, 0.0])  # and walks on as fast as it was asked to
 turned = env.reward_manager.get_term_cfg("heading_off")
 out["turned"] = float(turned.func(env)[j]) * turned.weight
+fast = env.reward_manager.get_term_cfg("too_fast")
+ask = t.vel_command_b[j, :2].clone()
+out["fast"] = []
+for k in (1.0, 1.15, 2.0):
+    follow.v[j, :2] = k * ask
+    out["fast"].append(float(fast.func(env, **fast.params)[j]))
+out["ask"] = float(ask.norm())
+follow.v[j] = torch.tensor([float(t.asked[j, 0]), 0.0, 0.0])
 out["dodge"] = [float(follow(env, axis="lin")[j]), float(t.vel_command_b[j, 2])]
 out["held"] = [kind[i] for i in range(16) if not bool(t.held[i]) and not bool(t.is_standing_env[i])]
 # standing still with a held forward command ends the episode after 3.2 s, half the asked speed does not
@@ -192,6 +200,8 @@ def test_task():
     assert abs(got["turned"] + 4.0) < 0.1
     assert got["dodge"][0] < 0.01 and got["dodge"][1] == 0.5
     assert all(not k.startswith(("up", "down")) for k in got["held"])
+    assert got["fast"][:2] == [0.0, 0.0]
+    assert got["fast"][2] == pytest.approx(min(0.3, max(0.0, 0.85 * got["ask"] - 0.02)), abs=1e-4)
     # the controller's gravity filter with every reading stays level over hard landings, the old one does not
     assert got["tilt"][0] < 0.03 and got["tilt"][1] > 0.08, got["tilt"]
     assert abs(got["stalled"][0] - 3.2) < 0.1 and got["stalled"][1] is None, got["stalled"]

@@ -46,7 +46,7 @@ def test_v2_robot():
     want = [f"{s}_{j}" for s in "lr" for j in leg]
     assert [j for j in got["joints"] if j in want] == want  # the policy's order
     assert abs(got["knee"][1] - 1.92) < 0.02  # 110 deg
-    assert {25.0, 50.0, 60.0, 80.0, 100.0, 120.0} <= set(got["legs"])
+    assert {25.0, 50.0, 100.0, 120.0} <= set(got["legs"])
 
 
 FLIGHT = """

@@ -60,24 +60,37 @@ MOTORS = {
 }
 ANKLE_RATIO = 1.47  # ankle torque / motor torque (crank 34 mm, lever 50 mm)
 # kd: a delayed speed term shakes the rotor J against the flex K of the leg when w x delay passes about pi / 2 at
-# the w where J w^2 - K - kp = kd w (v1.1 hummed, robo L164 / L170; the v2.0 hip roll with kd 0.9 in the sim). 1.5 ms inside the RobStride driver is ASSUMED (SteadyWin: 2.25 ms
-# measured), so the light RS00 and EL05 rotors get little kd. Measure both on the first motor, then raise them.
+# the w where J w^2 - K - kp = kd w (v1.1 hummed, robo L164 / L170; the v2.0 hip roll with kd 0.9 in the sim).
+# 2027-01-01: 2.25 ms inside the driver, as measured on v1.1's motors (1.5 ms assumed before: with 2.25 the hip roll of
+# every walking policy shook before the first step). Softer hips for it: hip roll / yaw were 80 / 60 and 0.4, hip
+# pitch kd 2.5, arms kd 0.2. robo's robot.toml has the same numbers as limits (kp_max, kd_max).
 # joint -> (motor, gear between motor and joint, kp, kd, peak torque at the joint)
 JOINTS = {
-    "hip_pitch": ("rs02", 1.0, 100.0, 2.5, 17.0),
-    "hip_roll": ("rs00", 1.0, 80.0, 0.4, 14.0),
-    "hip_yaw": ("rs00", 1.0, 60.0, 0.4, 14.0),
+    "hip_pitch": ("rs02", 1.0, 100.0, 1.0, 17.0),
+    "hip_roll": ("rs00", 1.0, 50.0, 0.5, 14.0),
+    "hip_yaw": ("rs00", 1.0, 50.0, 0.5, 14.0),
     "knee": ("rs06", 1.0, 120.0, 3.0, 36.0),
     "ankle_pitch": ("rs00", ANKLE_RATIO, 50.0, 1.0, 14.0 * ANKLE_RATIO),
-    "shoulder_pitch": ("el05", 1.0, 25.0, 0.2, 6.0),
-    "elbow": ("el05", 1.0, 25.0, 0.2, 6.0),
+    "shoulder_pitch": ("el05", 1.0, 25.0, 0.1, 6.0),
+    "elbow": ("el05", 1.0, 25.0, 0.1, 6.0),
 }
 ANKLE_RATED_NM = 5.0 * ANKLE_RATIO
 
 V_NOMINAL = 43.0
 V_RANGE = (38.0, 49.0)  # 12 cells under load: 3.2 .. 4.1 V
 STRENGTH_RANGE = (0.8, 1.05)  # the curves above are the maker's, not measured
-ARMATURE_RANGE = (0.6, 1.6)  # the rotor inertias in the XML are estimates
+# Rotor inertia at the joint [kg m^2]: from as light as v1.1's motors or the data sheet to what others measured on these
+# motors (RS00 20x, EL05 12x, RS06 1.7x the data sheet: github.com/orribbie/ActuBench, MotomindKR/bello-stack PR 157).
+ARMATURE_RANGE = (0.6, 1.6)  # of the XML's (data sheet), for the tasks that are not "Real"
+ARMATURE = {
+    "hip_pitch": (0.0042, 0.012),
+    "hip_roll": (0.0022, 0.0203),
+    "hip_yaw": (0.0022, 0.0203),
+    "knee": (0.012, 0.0203),
+    "ankle_pitch": (0.00475, 0.0439),
+    "shoulder_pitch": (0.0007, 0.0084),
+    "elbow": (0.0007, 0.0084),
+}
 BUS_LIMIT_A = 30.0  # one string of P30B cells
 
 SHOULDER_RANGE = (-math.pi, math.radians(30.0))  # - = forward / up
@@ -87,6 +100,12 @@ KNEE_MAX_DEG = 110.0  # no pose dependence: nothing is behind the hip
 
 def joint(name: str) -> tuple:
     return JOINTS[name.split("_", 1)[1]]
+
+
+def armature(name: str) -> float:
+    """The middle of ARMATURE (geometric), for the runs without randomization."""
+    lo, hi = ARMATURE[name.split("_", 1)[1]]
+    return math.sqrt(lo * hi)
 
 
 def motor_code(j: str) -> str:

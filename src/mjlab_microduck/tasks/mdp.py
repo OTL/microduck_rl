@@ -10879,6 +10879,27 @@ def qdd_terrain_levels_follow(
 # --- stairs with a floor map (tasks/qdd_biped_stairs.py) ---
 
 
+def qdd_too_fast(
+    env: ManagerBasedRlEnv,
+    factor: float,
+    margin: float,
+    command_name: str = "twist",
+    follow_term: str = "follow_lin",
+    min_cmd: float = 0.05,
+    cap: float = 0.3,
+) -> torch.Tensor:
+    """COST [m/s]: how much faster than ``factor`` x command + ``margin`` the torso goes the way it was told to, at the
+    stride average of ``follow_term`` (qdd_command_follow, which pays the same from 1 x on: the stairs policies
+    walked at 1.3 - 1.9 x, landing harder)."""
+    v = env.reward_manager.get_term_cfg(follow_term).func.v[:, :2]
+    c = env.command_manager.get_command(command_name)[:, :2]
+    speed = torch.linalg.norm(c, dim=1)
+    along = (v * c).sum(dim=1) / speed.clamp(min=1e-6)
+    over = torch.clamp(along - factor * speed - margin, 0.0, cap) * (speed > min_cmd).float()
+    env.extras.setdefault("log", {})["Metrics/too_fast"] = over.mean()
+    return torch.nan_to_num(over, nan=0.0)
+
+
 def qdd_foothold_edge(
     env: ManagerBasedRlEnv, sensor_name: str, height_sensor_name: str, drop: float, free_above_m: float | None = None
 ) -> torch.Tensor:
