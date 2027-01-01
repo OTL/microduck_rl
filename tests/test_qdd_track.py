@@ -79,3 +79,36 @@ def test_the_skill_files_are_in_git():
     if r.returncode or not r.stdout:
         pytest.skip("no git here")
     assert {f for f in os.listdir(d) if f.endswith((".json", ".npz"))} <= set(r.stdout.split())
+
+
+ANKLE = """
+import itertools, torch, types
+import mjlab.tasks
+from mjlab_microduck.actuator.qdd_motor import RotorOnFlex
+from mjlab_microduck.robot import qdd_v2
+from mjlab_microduck.tasks import qdd_biped_real as R, qdd_biped_track as K
+DT, (own, hi, lo) = 0.0025, K.ANKLE_ROTOR
+rotor = [max(qdd_v2.ARMATURE["ankle_pitch"][0] - own, own), 1.15 * qdd_v2.ARMATURE["ankle_pitch"][1] - own]
+# free foot ... standing on it
+c = itertools.product([x + own for x in (0.0006, 0.0026, 0.05, 0.5, 3.0)], rotor, (45.0, 55.0), R.ROTOR_KD_RANGE, (lo, hi), R.ROTOR_FLEX_DAMPING, R.ROTOR_DELAY_S)
+load, rotor, kp, kd, k, damp, delay = torch.tensor(list(c)).T[..., None]
+n = len(load)
+r = RotorOnFlex(n, torch.tensor([0]), DT)
+r.set(torch.arange(n), rotor, kp, kd, k, damp, delay)
+act = types.SimpleNamespace(available=lambda e, v: (torch.full_like(v, -1e9), torch.full_like(v, 1e9)))
+q, v, o, most = torch.zeros(n, 1), torch.zeros(n, 1), torch.zeros(n, 1), 0.0
+for i in range(1200):
+    v = (v + DT * r.step(act, types.SimpleNamespace(pos=q, vel=v, position_target=o + 0.05, velocity_target=o, effort_target=o)) / load) / (1 + DT * 0.05 / load)
+    q = q + DT * v
+    if i > 1100:
+        most = max(most, float((r.pos - q).abs().max()))
+print("OUT" + str(most))
+"""
+
+
+def test_the_ankle_rotor_does_not_hum():
+    env = os.environ | {"CUDA_VISIBLE_DEVICES": "", "QDD_ROBOT": "v2"}
+    r = subprocess.run([sys.executable, "-W", "ignore", "-c", ANKLE], env=env, capture_output=True, text=True)
+    lines = [x for x in r.stdout.splitlines() if x.startswith("OUT")]
+    assert lines, r.stderr[-2000:]
+    assert float(lines[0][3:]) < 0.03  # rad between rotor and foot 3 s later

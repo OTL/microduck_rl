@@ -10352,13 +10352,14 @@ def randomize_qdd_rotor(
     flex_damping_range: tuple[float, float],
     delay_s_range: tuple[float, float],
     joint_damping: float,
-    light_links: dict[str, tuple[float, float]] | None = None,
+    light_links: dict[str, tuple[float, ...]] | None = None,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> None:
     """RESET EVENT, after randomize_qdd_flex_gains, the armature and the kd: the rotors of
     ``joints`` become bodies of their own (actuator/qdd_motor.py RotorOnFlex). ``kd``: joint name without its side ->
     the driver's kd; ``joint_damping``: what stays in the joint. ``stiffness_range``: of their flex [Nm/rad], log-uniform.
-    ``light_links``: joint -> (rotor inertia left on the link and least of the rest, stiffest flex), for links so light
+    ``light_links``: joint -> (rotor inertia left on the link and least of the rest, stiffest flex, softest flex if not the
+    others'), for links so light
     that the torque of the flex, explicit at 5 ms, would blow up. The other joints keep the softer gain."""
     from mjlab_microduck.actuator.qdd_motor import QddMotorActuator, RotorOnFlex
 
@@ -10382,6 +10383,8 @@ def randomize_qdd_rotor(
         dof = asset.indexing.joint_v_adr[ids]
         names = [act.target_names[i].split("_", 1)[1] for i in cols]
         light = [(light_links or {}).get(j, (None, stiffness_range[1])) for j in names]
+        lo = torch.tensor([math.log(x[2] if len(x) > 2 else stiffness_range[0]) for x in light], device=dev)
+        light = [x[:2] for x in light]
         if act.rotor is None:
             act.rotor = RotorOnFlex(env.num_envs, torch.tensor(cols, device=dev), env.physics_dt)
             act.rotor_inertia = field.dof_armature[:, dof].clone()
@@ -10396,7 +10399,7 @@ def randomize_qdd_rotor(
         own = torch.tensor([x or 0.0 for x, _ in light], device=dev)
         inertia = torch.maximum(act.rotor_inertia[env_ids] - own, own)
         kp = act.stiffness[env_ids][:, cols] / flex["gain"][env_ids[:, None], ids]
-        lo, hi = math.log(stiffness_range[0]), torch.tensor([math.log(x) for _, x in light], device=dev)
+        hi = torch.tensor([math.log(x) for _, x in light], device=dev)
         k = torch.exp(lo + (hi - lo) * torch.rand(n, len(cols), device=dev))
         flex["k"][env_ids[:, None], ids] = k
         nominal = torch.tensor([kd[j] for j in names], device=dev)

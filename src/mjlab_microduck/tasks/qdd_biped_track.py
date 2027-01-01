@@ -52,6 +52,12 @@ RESIDUAL_START = 0.1
 ITERATIONS = 3_000
 INIT_STD = 0.5  # of a residual of 0.25 rad
 
+# The ankle's rotor on the flex too, unlike the other tasks: with the heavy one (0.044 kg m2, 110 Nm/rad) it swings at 8 Hz
+# under the standing foot, and the policy of run 1 at 500 fed that on the controller until it fell (2027-01-01). kg m2 on the
+# link, stiffest and softest flex [Nm/rad] (robo walk_directions.py: 200 and 110)
+ANKLE_ROTOR = (0.002, 250.0, 90.0)
+ANKLE_DELAY_S = (0.0025, 0.0075)  # the command's, next to the driver's in the rotor model; scripts/joint_response.py
+
 BODIES = tuple(["torso"] + [f"{s}_{b}" for s in "lr" for b in ("thigh", "shank", "foot", "upper_arm", "forearm")])
 FEET = ("l_foot", "r_foot")
 START_FRACTION = 0.15  # of the episodes start standing, as on the robot
@@ -458,6 +464,20 @@ def make_qdd_biped_track_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     robot.articulation = replace(robot.articulation, actuators=(*robot.articulation.actuators, side))
     home = {"l_shoulder_roll": rc.ARM_SIDE_HOME, "r_shoulder_roll": -rc.ARM_SIDE_HOME}
     robot.init_state = replace(robot.init_state, joint_pos={**dict(robot.init_state.joint_pos), **home})
+
+    if ANKLE_ROTOR:
+        p = cfg.events["randomize_rotor"].params
+        p["joints"] = r".*_(hip_roll|hip_yaw|hip_pitch|knee|ankle_pitch)"
+        mid = math.sqrt(ANKLE_ROTOR[1] * ANKLE_ROTOR[2])
+        p["light_links"] = {**p["light_links"], "ankle_pitch": (ANKLE_ROTOR[0], mid, mid) if play else ANKLE_ROTOR}
+        lo, hi = (int(round(x / cfg.sim.mujoco.timestep)) for x in ((sum(ANKLE_DELAY_S) / 2,) * 2 if play else ANKLE_DELAY_S))
+        robot.articulation = replace(
+            robot.articulation,
+            actuators=tuple(
+                replace(a, delay_min_lag=lo, delay_max_lag=hi) if "ankle" in a.target_names_expr[0] else a
+                for a in robot.articulation.actuators
+            ),
+        )
 
     old = cfg.commands["skill"]
     cfg.commands["skill"] = TrackCommandCfg(
