@@ -8088,6 +8088,17 @@ def geom_solref_timeconst(
     )
 
 
+def _qdd_foot_left_above(env: ManagerBasedRlEnv, height_sensor_name: str, drop_m: float) -> torch.Tensor:
+    """[B, 2] bool: the other sole is more than ``drop_m`` lower than this one and ahead of it, i.e. this is the foot
+    that stays on the upper step while the robot goes down (going up, the upper foot is the one ahead: not free).
+    With its sole flat a 15 cm step needs 66 deg of ankle and v2.0 has 50: the heel has to come up and the sole has
+    to roll over the edge."""
+    p = env.scene[height_sensor_name].data.frame_pos_w  # [B, 2, 3]
+    d = p.flip(1) - p
+    yaw = env.scene["robot"].data.heading_w.unsqueeze(1)
+    return (d[..., 2] < -drop_m) & (d[..., 0] * torch.cos(yaw) + d[..., 1] * torch.sin(yaw) > 0.05)
+
+
 def feet_tilt_near_ground(
 
     env: ManagerBasedRlEnv,
@@ -8096,10 +8107,12 @@ def feet_tilt_near_ground(
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
     height_sensor_name: str | None = None,
     height_offset: float = 0.0,
+    free_above_m: float | None = None,
 ) -> torch.Tensor:
     """COST (>= 0): sole tilt (|xy of gravity in the foot frame|^2) for feet in
     contact or within ``height_threshold`` of the ground -> flat touchdown and
-    flat stance. Airborne feet higher up are free (toe-off / swing)."""
+    flat stance. Airborne feet higher up are free (toe-off / swing).
+    ``free_above_m``: so is a foot this much above the other one (_qdd_foot_left_above)."""
     from mjlab.sensor import ContactSensor
     import torch.nn.functional as F
 
@@ -8113,6 +8126,8 @@ def feet_tilt_near_ground(
     h = qdd_sole_height(env, asset_cfg, height_sensor_name, height_offset)
     assert sensor.data.found is not None
     near = (sensor.data.found > 0) | (h < height_threshold)
+    if free_above_m is not None:
+        near = near & ~_qdd_foot_left_above(env, height_sensor_name, free_above_m)
     return torch.nan_to_num((tilt * near.float()).sum(dim=1), nan=0.0)
 
 
@@ -8182,7 +8197,12 @@ class qdd_quiet_descent:
     floor at ``v_floor``: excess over sqrt(v_floor^2 + 2 brake h), worst corner of each foot, squared, summed.
 
     ``feet_touchdown_velocity`` pays once per footfall, for the middle of the sole one step (up to 8 mm) before
-    the contact. This one has a slope over the whole descent and sees the toe that slaps down after the heel."""
+    the contact. This one has a slope over the whole descent and sees the toe that slaps down after the heel.
+
+    ``step_sensor_name`` (a scan of the ground before and behind each foot): a foot with more than ``step_m`` of
+    height difference around it pays ``step_share`` of the cost. Going down 15 cm steps it was 2.5 points a step,
+    which made waiting at the edge pay more than going down (stairs run 7, 2027-01-01).
+    ``cap``: most of one foot. Without it the feet of a robot that is falling were 99 % of the whole cost there."""
 
     def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
         robot = env.scene["robot"]
@@ -8197,6 +8217,10 @@ class qdd_quiet_descent:
         asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
         height_sensor_name: str | None = None,
         height_offset: float = 0.0,
+        step_sensor_name: str | None = None,
+        step_m: float = 0.04,
+        step_share: float = 1.0,
+        cap: float | None = None,
     ) -> torch.Tensor:
         from mjlab.utils.lab_api.math import quat_apply
 
@@ -8208,8 +8232,13 @@ class qdd_quiet_descent:
         vz = v_site + w[..., 0] * r[..., 1] - w[..., 1] * r[..., 0]
         h = qdd_sole_height(env, asset_cfg, height_sensor_name, height_offset).unsqueeze(-1) + r[..., 2]
         allowed = torch.sqrt(v_floor**2 + 2.0 * brake * torch.clamp(h, min=0.0))
-        cost = torch.square(torch.clamp(-vz - allowed, min=0.0)).amax(dim=2).sum(dim=1)
-        return torch.nan_to_num(cost, nan=0.0)
+        cost = torch.square(torch.clamp(-vz - allowed, min=0.0)).amax(dim=2)
+        if cap is not None:
+            cost = torch.clamp(cost, max=cap)
+        if step_sensor_name is not None:
+            z = env.scene[step_sensor_name].data.hit_pos_w[..., 2].view(env.num_envs, 2, -1)
+            cost = torch.where(z.amax(dim=-1) - z.amin(dim=-1) > step_m, step_share * cost, cost)
+        return torch.nan_to_num(cost.sum(dim=1), nan=0.0)
 
 
 class qdd_ramp_weights:
@@ -10850,13 +10879,18 @@ def qdd_terrain_levels_follow(
 # --- stairs with a floor map (tasks/qdd_biped_stairs.py) ---
 
 
-def qdd_foothold_edge(env: ManagerBasedRlEnv, sensor_name: str, height_sensor_name: str, drop: float) -> torch.Tensor:
+def qdd_foothold_edge(
+    env: ManagerBasedRlEnv, sensor_name: str, height_sensor_name: str, drop: float, free_above_m: float | None = None
+) -> torch.Tensor:
     """COST in [0, 2]: share of each loaded sole that has no ground within ``drop`` m under it (over the
-    edge of a step), summed over the feet. ``height_sensor_name``: a scan of points under the whole sole."""
+    edge of a step), summed over the feet. ``height_sensor_name``: a scan of points under the whole sole.
+    ``free_above_m``: a foot this much above the other one is free (_qdd_foot_left_above)."""
     contact = env.scene[sensor_name].data.found > 0  # [B, F]
     scan = env.scene[height_sensor_name]
     d, f = scan.data, contact.shape[1]
     h = d.frame_pos_w[:, :, 2:3] - d.hit_pos_w[..., 2].view(contact.shape[0], f, -1)
+    if free_above_m is not None:
+        contact = contact & ~_qdd_foot_left_above(env, height_sensor_name, free_above_m)
     cost = ((h > drop).float().mean(dim=-1) * contact.float()).sum(dim=1)
     env.extras.setdefault("log", {})["Metrics/foothold_edge"] = cost.mean()
     return cost

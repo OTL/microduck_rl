@@ -78,14 +78,20 @@ POSE_STD = {r".*hip_pitch.*": 0.8, r".*knee.*": 0.8, r".*ankle.*": 0.45}
 STALL = dict(share=0.2, tau_s=2.0)
 # the quiet terms stay at a third: learn the steps first, make it quiet again afterwards
 QUIET_SHARE = 0.33
+# from the eighth run on: the braking curve counts in full on even ground and hardly next to a step (before: a third
+# everywhere, so that the policy was three times as loud as the quiet one and going down cost more than waiting)
+QUIET_STEP_SHARE = 0.05
+QUIET_CAP = 0.25  # (m/s)^2: a sole that comes down 0.5 m/s too fast
+# and the foot left on the upper step may lift its heel and roll over the edge once the other one is this much lower
+FREE_ABOVE_M = 0.04
 # 3 in the quiet task. Standing in front of the stairs never falls: with 3 it got 10.1 points a step and walking
 # 12.5 (scripts/reward_breakdown.py)
-FOLLOW_WEIGHT = 4.5
+FOLLOW_WEIGHT = 6.0  # 4.5 until run 7: on 15 cm steps down, walking got 9.5 a step and waiting 10.1
 # The controller's tilt was up to 13 deg off on stairs (hard landings; robo L256): it now counts every accelerometer
 # reading while walking, with robot.toml [imu] walk_kp = 0.5. The same filter here.
 GRAVITY_KP, GRAVITY_KP_PLAY = (0.3, 0.7), (0.5, 0.5)
-# Each run starts its robots on rows 0 .. this one (the rows reached are not in the checkpoint): 2 .. 10 cm steps
-START_LEVEL = 4
+# Each run starts its robots on rows 0 .. this one (the rows reached are not in the checkpoint)
+START_LEVEL = 6
 AXIS = dict(
     rel_axis_forward=0.45,
     rel_axis_backward=0.05,
@@ -105,7 +111,7 @@ def stairs_terrains_cfg(size: float, rows: int) -> TerrainGeneratorCfg:
     sub = {
         "flat": terrain_gen.BoxFlatTerrainCfg(proportion=0.08),
         "boards": terrain_gen.BoxRandomSpreadTerrainCfg(
-            proportion=0.12,
+            proportion=0.10,
             num_boxes=60,
             box_width_range=(0.1, 0.5),
             box_length_range=(0.1, 0.5),
@@ -113,7 +119,7 @@ def stairs_terrains_cfg(size: float, rows: int) -> TerrainGeneratorCfg:
             platform_width=0.8,
             border_width=0.25,
         ),
-        "ramps": BoxRampsTerrainCfg(proportion=0.08, slope_deg_range=(0.0, 12.0)),
+        "ramps": BoxRampsTerrainCfg(proportion=0.06, slope_deg_range=(0.0, 12.0)),
         "grid": terrain_gen.BoxRandomGridTerrainCfg(
             proportion=0.16, grid_width=0.35, grid_height_range=(0.01, BLOCK_MAX), platform_width=1.0
         ),
@@ -122,7 +128,7 @@ def stairs_terrains_cfg(size: float, rows: int) -> TerrainGeneratorCfg:
     for name in STAIR_TYPES:
         d, tread = name.split("_")
         sub[name] = kinds[d](
-            proportion=0.16 if d == "up" else 0.12,
+            proportion=0.14 if d == "up" else 0.16,  # down is the weak side (runs 1-7: 0.16 / 0.12)
             step_height_range=(0.02, STEP_MAX),
             step_width=int(tread) / 100,
             platform_width=PLATFORM,
@@ -239,11 +245,19 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     r["foothold_edge"] = RewardTermCfg(
         func=microduck_mdp.qdd_foothold_edge,
         weight=EDGE_WEIGHT,
-        params={"sensor_name": contact, "height_sensor_name": "sole_clearance_scan", "drop": EDGE_DROP},
+        params={
+            "sensor_name": contact,
+            "height_sensor_name": "sole_clearance_scan",
+            "drop": EDGE_DROP,
+            "free_above_m": FREE_ABOVE_M,
+        },
     )
+    assert r["feet_flat"].params["height_sensor_name"] == "sole_clearance_scan"
+    r["feet_flat"].params["free_above_m"] = FREE_ABOVE_M
     r["stumble"] = RewardTermCfg(
         func=microduck_mdp.qdd_feet_stumble, weight=STUMBLE_WEIGHT, params={"sensor_name": contact}
     )
+    r["quiet_descent"].params |= {"step_sensor_name": "step_scan", "step_share": QUIET_STEP_SHARE, "cap": QUIET_CAP}
     if not play:
         r["heading_off"] = RewardTermCfg(func=microduck_mdp.qdd_heading_off, weight=HEADING_WEIGHT)
     if play:
@@ -251,7 +265,7 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         cfg.commands["twist"] = microduck_mdp.SteeredScheduleCommandCfg(**twist)
     else:
         for name, w in R.QUIET_WEIGHTS.items():
-            if name in ("quiet_descent", "touchdown_velocity", "foot_slip", "joint_speed"):
+            if name in ("touchdown_velocity", "foot_slip", "joint_speed"):
                 w = QUIET_SHARE * w
             if name == "follow_lin":
                 w = FOLLOW_WEIGHT

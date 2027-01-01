@@ -135,6 +135,22 @@ def test_edges_down_are_late_and_steps_up_are_not():
     assert ((mixed[0, :, 8] < 0.0) & (mixed[0, :, 8] > -0.15)).all() and torch.equal(mixed[0, :, :8], h[0].view(fm.NY, -1)[:, :8])
 
 
+def test_only_the_foot_left_on_the_upper_step_is_free():
+    from types import SimpleNamespace as NS
+
+    from mjlab_microduck.tasks.mdp import _qdd_foot_left_above
+
+    feet = [  # left, right (x, y, z), heading 0
+        [[0.0, 0.1, 0.0], [0.3, -0.1, -0.15]],  # going down: the right foot is below and ahead
+        [[0.0, 0.1, 0.0], [0.3, -0.1, 0.15]],  # going up
+        [[0.0, 0.1, 0.0], [0.3, -0.1, 0.0]],
+    ]
+    env = NS(scene={"scan": NS(data=NS(frame_pos_w=torch.tensor(feet))), "robot": NS(data=NS(heading_w=torch.zeros(3)))})
+    assert _qdd_foot_left_above(env, "scan", 0.04).tolist() == [[True, False], [False, False], [False, False]]
+    env.scene["robot"].data.heading_w += 3.1416  # facing the other way, the first one goes up backwards
+    assert _qdd_foot_left_above(env, "scan", 0.04).tolist() == [[False, False], [False, True], [False, False]]
+
+
 def test_widened_policy_is_the_same_policy():
     torch.manual_seed(0)
     w = torch.randn(4, 53)
