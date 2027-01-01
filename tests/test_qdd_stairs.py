@@ -40,8 +40,11 @@ slope = torch.tensor([k.startswith("slope") for k in kind])
 head, tw = env.scene["robot"].data.heading_w[slope], env.command_manager.get_term("twist")
 off = (env.scene["robot"].data.root_link_pos_w - env.scene.env_origins)[slope]
 out["slopes"] = [int(slope.sum()), float(torch.sin(head).abs().max()), float(off[:, :2].abs().max()), float(off[:, 2].max())]
-for _ in range(5):
-    _, _, _, _, _ = env.step(torch.zeros(16, env.action_manager.total_action_dim))
+logged = set()
+for k in range(6):
+    env.episode_length_buf[:] = 10**6 if k == 0 else 1  # one reset: the numbers of the curriculum and the endings
+    env.step(torch.zeros(16, env.action_manager.total_action_dim))
+    logged |= {n for n in env.extras["log"] if n.startswith(("Metrics/", "Episode_Termination/", "Curriculum/"))}
     for n, v in zip(env.reward_manager.active_terms, env.reward_manager._step_reward.unbind(1)):
         w = env.reward_manager.get_term_cfg(n).weight
         bad = float((v if w < 0 else -v).max())
@@ -140,6 +143,7 @@ for body in ("l_foot", "r_foot"):
     out["soles"][body] = float(min(np.ptp(p[w == i][:, 0]) for i in range(100) if (w == i).any())), int(min(np.bincount(w, minlength=100)))
 s = env.scene["feet_ground_contact"].data.found
 out["feet"] = list(s.shape)
+out["logged"] = sorted(logged)
 print("OUT" + json.dumps(out))
 """
 
@@ -217,6 +221,8 @@ def test_task():
     assert n >= 3 and yaw < 0.31 and xy < 0.62 and 0.3 < z < 1.0, got["slopes"]
     assert all(v < 1e-5 for v in got["along_x"]), got["along_x"]
     assert got["slide"] == pytest.approx(0.10, abs=5e-3)
+    assert len(got["logged"]) <= 40, got["logged"]  # yatai keeps no more
+    assert {"Metrics/sideways", "Metrics/too_fast", "Curriculum/terrain_levels/slope_side"} <= set(got["logged"])
     assert got["fast"][:2] == [0.0, 0.0]
     assert got["fast"][2] == pytest.approx(min(0.3, max(0.0, 0.85 * got["ask"] - 0.02)), abs=1e-4)
     # the controller's gravity filter with every reading stays level over hard landings, the old one does not

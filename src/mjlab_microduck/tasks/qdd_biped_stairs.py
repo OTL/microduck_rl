@@ -276,6 +276,9 @@ def make_qdd_biped_stairs_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         r["heading_off"] = RewardTermCfg(func=microduck_mdp.qdd_heading_off, weight=HEADING_WEIGHT)
         r["too_fast"] = RewardTermCfg(func=microduck_mdp.qdd_too_fast, weight=TOO_FAST_WEIGHT, params=TOO_FAST)
         r["sideways"] = RewardTermCfg(func=microduck_mdp.qdd_sideways, weight=SIDEWAYS_WEIGHT, params=SIDEWAYS)
+        # yatai keeps the first 40 numbers of a log, and run 11 lost "sideways" and "too_fast" to these two
+        r["stand_square"].params["log"] = False
+        r["bus_current"].params["log_max"] = False
         cfg.events["face_along_x"] = EventTermCfg(
             func=microduck_mdp.qdd_face_along_x, mode="reset", params={"types": tuple(SLOPES), "spread": 0.3}
         )

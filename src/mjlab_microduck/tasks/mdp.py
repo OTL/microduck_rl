@@ -8000,6 +8000,7 @@ def stand_square_stance(
     command_name: str = "gait",
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
     coarse_scale: float = 1.0,
+    log: bool = True,
 ) -> torch.Tensor:
     """REWARD in [0, 1], only while the gait clock is paused (command ~ 0):
     mean of four Gaussian kernels for a square, settled stance
@@ -8051,7 +8052,8 @@ def stand_square_stance(
     r_pose = torch.exp(-dev / pose_std**2)
 
     r = (r_offset + r_hip + r_load + r_pose) / 4.0
-    env.extras["log"]["Metrics/stand_foot_offset_x"] = (dx.abs() * standing).sum() / torch.clamp(standing.sum(), min=1.0)
+    if log:
+        env.extras["log"]["Metrics/stand_foot_offset_x"] = (dx.abs() * standing).sum() / torch.clamp(standing.sum(), min=1.0)
     return torch.nan_to_num(r * standing, nan=0.0)
 
 
@@ -9927,6 +9929,7 @@ def skill_bus_current_cost(
     action_name: str = "joint_pos",
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
     cap_a: float | None = None,
+    log_max: bool = True,
 ) -> torch.Tensor:
     """COST (>= 0): relu(I_bus - threshold)^2 [A^2] (the excess clipped at cap_a if given:
     a bounded cost, so a gait that cannot avoid the peaks yet does not learn to stand still), I_bus = motor bus current
@@ -9939,7 +9942,8 @@ def skill_bus_current_cost(
     term = env.action_manager.get_term(action_name)
     if getattr(term, "bus_max", None) is not None:  # skill / get-up reference actions
         i_bus = torch.maximum(i_bus, term.bus_max)
-    env.extras["log"]["Metrics/hop_bus_a_max"] = i_bus.max()
+    if log_max:
+        env.extras["log"]["Metrics/hop_bus_a_max"] = i_bus.max()
     env.extras["log"]["Metrics/bus_a_mean_peak"] = i_bus.mean()
     ex = torch.clamp(i_bus - threshold_a, min=0.0)
     if cap_a is not None:
