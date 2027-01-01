@@ -68,3 +68,14 @@ def test_track_task():
     for name, w in got["weights"].items():
         assert (w > 0) == (name in good), name
         assert got["rew"][name] * w >= 0, name
+
+
+def test_the_skill_files_are_in_git():
+    """*.npz is ignored here: a motion that only exists on this disk passes every other check (robo L302)"""
+    import pytest
+
+    d = os.path.join(os.path.dirname(__file__), "../src/mjlab_microduck/robot/qdd_biped/skills")
+    r = subprocess.run(["git", "ls-files"], cwd=d, capture_output=True, text=True)
+    if r.returncode or not r.stdout:
+        pytest.skip("no git here")
+    assert {f for f in os.listdir(d) if f.endswith((".json", ".npz"))} <= set(r.stdout.split())
