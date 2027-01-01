@@ -9065,6 +9065,8 @@ class SkillClockCommand(CommandTerm):
         self.ref_roll = f(ref["roll"])
         self.ref_height = f(ref["height"])
         self.ref_quat = f(ref["quat"])
+        # turning of the torso over the planted feet [rad/s] (skill_balance)
+        self.ref_yaw_rate = f(np.gradient(ref["yaw"], env.step_dt))
         self.in_skill = torch.tensor(ref["in_skill"], dtype=torch.bool, device=dev)
         # contact schedule (schema 2): masks per skill step (all False without a flight)
         b = lambda key: torch.tensor(ref[key], dtype=torch.bool, device=dev)  # noqa: E731
@@ -9178,6 +9180,10 @@ class SkillClockCommand(CommandTerm):
         dq = torch.zeros_like(q)
         q[:, self.joint_ids] = self.ref_q[k]
         dq[:, self.joint_ids] = self.ref_dq[k]
+        if self.cfg.rsi_action_name:  # the keyed joints outside the table (arms) start where they should be too
+            act = self._env.action_manager.get_term(self.cfg.rsi_action_name)
+            i = torch.clamp(k * act._dec, 0, act._n_sub - 1)
+            q[:, act._target_ids], dq[:, act._target_ids] = act.ref_q[i], act.ref_dq[i]
         asset.write_joint_state_to_sim(q, dq, env_ids=rsi)
         root = torch.zeros(len(rsi), 13, device=self.device)
         root[:, 0:2] = asset.data.root_link_pos_w[rsi, 0:2]
@@ -9243,6 +9249,7 @@ class SkillClockCommandCfg(CommandTermCfg):
     rsi_fraction: float = 0.3
     rsi_jump_fraction: float = 0.0  # of the RSI starts: inside a jump (push-off / flight)
     rsi_height_offset: float = 0.003  # m, spawn the soles just above the floor
+    rsi_action_name: str = ""  # reference action whose targets also place the joints outside the table at an RSI start
     rsi_focus_window: tuple[float, float] | None = None  # s: part of the RSI starts in this window ...
     rsi_focus_fraction: float = 0.0  # ... (fraction of the RSI starts)
 
@@ -9306,12 +9313,17 @@ def skill_balance(
     lin_std: float,
     yaw_std: float,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    command_name: str | None = None,
 ) -> torch.Tensor:
     """REWARD in [0, 1]: the robot stays where it is (no drift / stepping / spinning):
-    exp(-|v_com_xy|^2 / lin_std^2 - w_z^2 / yaw_std^2)."""
+    exp(-|v_com_xy|^2 / lin_std^2 - w_z^2 / yaw_std^2). ``command_name``: w_z against the twist of the
+    torso that the reference asks for (a dance) instead of 0."""
     asset: Entity = env.scene[asset_cfg.name]
     v = asset.data.root_com_lin_vel_w[:, :2]
     wz = asset.data.root_link_ang_vel_w[:, 2]
+    if command_name is not None:
+        sk = _qdd_skill(env, command_name)
+        wz = wz - sk.ref_yaw_rate[sk.step_index]
     err = torch.sum(torch.square(v), dim=1) / lin_std**2 + torch.square(wz) / yaw_std**2
     return torch.nan_to_num(torch.exp(-err), nan=0.0)
 
@@ -9637,8 +9649,9 @@ class SkillReferenceJointPositionAction(_JointAction):
         # joints the table does not have (the arms, tasks/qdd_biped_arms.py): reference = the
         # default pose at rest (q = default, dq = tau_ff = 0) and the full residual.
         names = list(self._target_names)
-        known = [k for k, nm in enumerate(names) if nm in QDD_JOINT_NAMES]
-        order = [QDD_JOINT_NAMES.index(names[k]) for k in known]
+        columns = list(table.get("joint_names", QDD_JOINT_NAMES))
+        known = [k for k, nm in enumerate(names) if nm in columns]
+        order = [columns.index(names[k]) for k in known]
         default = self._entity.data.default_joint_pos[0, self._target_ids].detach().cpu().numpy()
         f = lambda a: torch.tensor(np.asarray(a, dtype=np.float32), device=self.device)  # noqa: E731
 
@@ -10339,13 +10352,14 @@ def randomize_qdd_rotor(
     flex_damping_range: tuple[float, float],
     delay_s_range: tuple[float, float],
     joint_damping: float,
-    light_links: dict[str, tuple[float, float]] | None = None,
+    light_links: dict[str, tuple[float, ...]] | None = None,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> None:
     """RESET EVENT, after randomize_qdd_flex_gains, the armature and the kd: the rotors of
     ``joints`` become bodies of their own (actuator/qdd_motor.py RotorOnFlex). ``kd``: joint name without its side ->
     the driver's kd; ``joint_damping``: what stays in the joint. ``stiffness_range``: of their flex [Nm/rad], log-uniform.
-    ``light_links``: joint -> (rotor inertia left on the link and least of the rest, stiffest flex), for links so light
+    ``light_links``: joint -> (rotor inertia left on the link and least of the rest, stiffest flex, softest flex if not the
+    others'), for links so light
     that the torque of the flex, explicit at 5 ms, would blow up. The other joints keep the softer gain."""
     from mjlab_microduck.actuator.qdd_motor import QddMotorActuator, RotorOnFlex
 
@@ -10369,6 +10383,8 @@ def randomize_qdd_rotor(
         dof = asset.indexing.joint_v_adr[ids]
         names = [act.target_names[i].split("_", 1)[1] for i in cols]
         light = [(light_links or {}).get(j, (None, stiffness_range[1])) for j in names]
+        lo = torch.tensor([math.log(x[2] if len(x) > 2 else stiffness_range[0]) for x in light], device=dev)
+        light = [x[:2] for x in light]
         if act.rotor is None:
             act.rotor = RotorOnFlex(env.num_envs, torch.tensor(cols, device=dev), env.physics_dt)
             act.rotor_inertia = field.dof_armature[:, dof].clone()
@@ -10383,7 +10399,7 @@ def randomize_qdd_rotor(
         own = torch.tensor([x or 0.0 for x, _ in light], device=dev)
         inertia = torch.maximum(act.rotor_inertia[env_ids] - own, own)
         kp = act.stiffness[env_ids][:, cols] / flex["gain"][env_ids[:, None], ids]
-        lo, hi = math.log(stiffness_range[0]), torch.tensor([math.log(x) for _, x in light], device=dev)
+        hi = torch.tensor([math.log(x) for _, x in light], device=dev)
         k = torch.exp(lo + (hi - lo) * torch.rand(n, len(cols), device=dev))
         flex["k"][env_ids[:, None], ids] = k
         nominal = torch.tensor([kd[j] for j in names], device=dev)
@@ -10654,6 +10670,18 @@ class QddRealGetupReferenceActionCfg(GetupReferenceJointPositionActionCfg):
         return QddRealGetupReferenceAction(self, env)
 
 
+def qdd_feed_forward_gain(asset: Entity) -> torch.Tensor:
+    """[B, J] what a torque feed-forward is scaled with: as kp, by the flex in series. Not where the rotor is a body of
+    its own (RotorOnFlex): there the driver's whole torque acts on the rotor."""
+    gain = asset.__dict__["_qdd_flex"]["gain"]
+    rotors = asset.__dict__.get("_qdd_rotors")
+    if rotors:
+        gain = gain.clone()
+        for _, ids in rotors:
+            gain[:, ids] = 1.0
+    return gain
+
+
 class QddRealSkillReferenceAction(QddEncoderSignals, SkillReferenceJointPositionAction):
     """The skill's reference table + residual, with the encoder readings of the
     controller (QddEncoderSignals) kept for the observation. Like the controller since
@@ -10706,7 +10734,7 @@ class QddRealSkillReferenceAction(QddEncoderSignals, SkillReferenceJointPosition
         self._clamp_target()
         st = self._entity.__dict__.get("_qdd_flex")
         if st is not None:  # the torque feed-forward works against the same flex as kp
-            tau = self.ref_tau[i] * st["gain"][:, self._target_ids]
+            tau = self.ref_tau[i] * qdd_feed_forward_gain(self._entity)[:, self._target_ids]
             self._entity.set_joint_effort_target(tau, joint_ids=self._target_ids)
         self._fresh[:] = False
 

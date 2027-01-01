@@ -158,6 +158,8 @@ TABLE_FOOT_CLEAR_RANGE_M = (0.0, 0.12)  # optional planned foot clearance (foot_
 
 if qdd_v2.V2:  # mochi v2.0: lengths x1.665, times x1.29, 176 x 76 mm soles, hips 0.156 m apart
     TORSO_HEIGHT_MIN_M = 0.30
+    DURATION_RANGE_S = (1.0, 20.0)  # the dance
+    MAX_JOINT_SPEED_RAD_S = 3.0
     FAST_TORSO_RATE_RAD_S = 8.0
     FEET_SPACING_RANGE_M = (0.10, 0.35)
     FOOT_HALF_LENGTH_M, FOOT_HALF_WIDTH_M = 0.088, 0.038
@@ -276,6 +278,7 @@ class FloorPose:
     feet_dz: float  # height difference of the soles [m]
     feet_spacing: float  # l - r sole offset along the ground y axis [m]
     support_margin: float  # signed distance of the CoM inside the support polygon [m]
+    yaw: float  # torso heading against the mean heading of the feet [rad], + = to the left
 
 
 def pitch_roll_from_gravity(g) -> tuple[float, float]:
@@ -355,6 +358,7 @@ class FloorKinematics:
         # sole tilt relative to each other (normals); toe-in / toe-out (yaw) is fine
         feet_angle = math.acos(max(-1.0, min(1.0, float(np.dot(Rl[:, 2], Rr[:, 2])))))
         pl_g, pr_g = to_g(pl), to_g(pr)
+        toes = Rg.T @ (Rl[:, 0] + Rr[:, 0])
         corners = []
         for p, R in ((pl, Rl), (pr, Rr)):
             for sx in (-1, 1):
@@ -374,6 +378,7 @@ class FloorKinematics:
             feet_dz=float(pl_g[2] - pr_g[2]),
             feet_spacing=float(pl_g[1] - pr_g[1]),
             support_margin=_inside_margin(hull, com[:2]),
+            yaw=-math.atan2(toes[1], toes[0]),
         )
 
 
@@ -519,6 +524,7 @@ def build_reference_arrays(
         "feet_dz": np.array([p.feet_dz for p in poses]),
         "feet_spacing": np.array([p.feet_spacing for p in poses]),
         "support_margin": np.array([p.support_margin for p in poses]),
+        "yaw": np.array([p.yaw for p in poses]),
         "in_skill": t < spec["duration_s"] - 1e-9,
     }
     eps = 1e-9

@@ -481,6 +481,23 @@ def add_arms_v2(spec: mujoco.MjSpec) -> mujoco.MjSpec:
     return spec
 
 
+QDD_ARM_SIDE_JOINTS = ("l_shoulder_roll", "r_shoulder_roll")  # v2.0: no policy drives them
+ARM_SIDE_HOME = math.radians(_v2_arms["roll_deg"]) if V2 else 0.0
+
+
+def add_arm_side_joints(spec: mujoco.MjSpec) -> mujoco.MjSpec:
+    """v2.0: the arm's sideways joint for the tasks that move it (the others hold it at ARM_SIDE_HOME). Left + = outward,
+    right - = outward, as in the robo repo."""
+    lo, hi = qdd_v2.ARM_SIDE_RANGE
+    for s, n in ((1, "l"), (-1, "r")):
+        spec.body(f"{n}_upper_arm").add_joint(
+            name=f"{n}_shoulder_roll", type=mujoco.mjtJoint.mjJNT_HINGE, axis=[1, 0, 0], ref=s * ARM_SIDE_HOME,
+            range=[lo, hi] if s > 0 else [-hi, -lo], armature=_v2_arms["armature"], damping=ARM_JOINT_DAMPING,
+            frictionloss=0.05,
+        )  # fmt: skip
+    return spec
+
+
 def add_arms(spec: mujoco.MjSpec) -> mujoco.MjSpec:
     """Add the two arms to a QDD biped spec (in place; returns it)."""
     if V2:

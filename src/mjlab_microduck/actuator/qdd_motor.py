@@ -144,6 +144,7 @@ class RotorOnFlex:
         """Torque on the link, mean over the coming physics step."""
         c, h = self.cols, self.dt / self.n_sub
         q, v, goal, ff = cmd.pos[:, c], cmd.vel[:, c], cmd.position_target[:, c], cmd.effort_target[:, c]
+        ff = ff + self.kd * cmd.velocity_target[:, c]  # 0 for the walking policies
         self.pos = torch.where(self.fresh, q, self.pos)
         self.vel = torch.where(self.fresh, v, self.vel)
         full = cmd.vel.clone()

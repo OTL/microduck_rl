@@ -29,7 +29,7 @@ def swing(load, rotor, kp, kd, k, c, delay, seconds, push=0.0):
     q, v, goal, zero = torch.zeros(n, 1), torch.zeros(n, 1), torch.full((n, 1), 0.05), torch.zeros(n, 1)
     link, motor = [], []
     for _ in range(round(seconds / DT)):
-        tau = r.step(act, types.SimpleNamespace(pos=q, vel=v, position_target=goal, effort_target=zero)) + push
+        tau = r.step(act, types.SimpleNamespace(pos=q, vel=v, position_target=goal, velocity_target=zero, effort_target=zero)) + push
         v = (v + DT * tau / load[:, None]) / (1 + DT * 0.05 / load[:, None])
         q = q + DT * v
         link.append(q[:, 0])

@@ -24,6 +24,7 @@ nohup.out
 beyondmimic_motions/
 artifacts/
 *.npz
+!src/mjlab_microduck/robot/qdd_biped/skills/*.npz
 !src/mjlab_microduck/robot/qdd_biped/getup_states.npz
 !src/mjlab_microduck/robot/qdd_biped/getup_demo_traj.npz
 !src/mjlab_microduck/robot/qdd_biped/getup_states_arms.npz

@@ -1,0 +1,181 @@
+{
+  "schema_version": 2,
+  "name": "dance",
+  "description": "v2.0 の踊り（13 秒、1 分に 120 拍、両足は床に付けたまま）: 拍に合わせて腕を振る、体をひねって天井を指す、両手を上げてひじを曲げ伸ばす、しゃがんで伸び上がる、お辞儀。元の動きは scripts/qdd_v2_dance.py。方策はその補正だけを学ぶ。",
+  "duration_s": 13.0,
+  "settle_s": 2.0,
+  "interpolation": "pchip",
+  "policy_rate_hz": 50,
+  "support": "both_feet",
+  "reference_table": "dance_ref.json",
+  "keyframes": [
+    {
+      "t": 0.0,
+      "note": "standing"
+    },
+    {
+      "t": 1.1,
+      "joints_deg": {
+        "l_hip_pitch": -33.9,
+        "l_hip_roll": -5.5,
+        "l_hip_yaw": 3.7,
+        "l_knee": 58.3,
+        "l_ankle_pitch": -24.5,
+        "r_hip_pitch": -37.8,
+        "r_hip_roll": -5.3,
+        "r_hip_yaw": 4.2,
+        "r_knee": 65.9,
+        "r_ankle_pitch": -28.3
+      }
+    },
+    {
+      "t": 1.6,
+      "joints_deg": {
+        "l_hip_pitch": -37.8,
+        "l_hip_roll": 5.3,
+        "l_hip_yaw": -4.1,
+        "l_knee": 65.9,
+        "l_ankle_pitch": -28.3,
+        "r_hip_pitch": -33.9,
+        "r_hip_roll": 5.5,
+        "r_hip_yaw": -3.7,
+        "r_knee": 58.3,
+        "r_ankle_pitch": -24.5
+      }
+    },
+    {
+      "t": 3.1,
+      "joints_deg": {
+        "l_hip_pitch": -35.8,
+        "l_hip_roll": -11.8,
+        "l_hip_yaw": -16.1,
+        "l_knee": 58.9,
+        "l_ankle_pitch": -21.4,
+        "r_hip_pitch": -29.3,
+        "r_hip_roll": -10.8,
+        "r_hip_yaw": -16.8,
+        "r_knee": 61.3,
+        "r_ankle_pitch": -30.2
+      }
+    },
+    {
+      "t": 4.1,
+      "joints_deg": {
+        "l_hip_pitch": -29.4,
+        "l_hip_roll": 10.7,
+        "l_hip_yaw": 16.7,
+        "l_knee": 61.3,
+        "l_ankle_pitch": -30.2,
+        "r_hip_pitch": -35.8,
+        "r_hip_roll": 11.7,
+        "r_hip_yaw": 16.0,
+        "r_knee": 58.9,
+        "r_ankle_pitch": -21.4
+      }
+    },
+    {
+      "t": 6.1,
+      "joints_deg": {
+        "l_hip_pitch": -29.4,
+        "l_hip_roll": 10.7,
+        "l_hip_yaw": 16.6,
+        "l_knee": 61.3,
+        "l_ankle_pitch": -30.1,
+        "r_hip_pitch": -35.9,
+        "r_hip_roll": 11.7,
+        "r_hip_yaw": 15.9,
+        "r_knee": 58.9,
+        "r_ankle_pitch": -21.4
+      }
+    },
+    {
+      "t": 7.1,
+      "joints_deg": {
+        "l_hip_pitch": -48.2,
+        "l_hip_roll": -0.0,
+        "l_hip_yaw": 0.0,
+        "l_knee": 67.3,
+        "l_ankle_pitch": -25.1,
+        "r_hip_pitch": -48.2,
+        "r_hip_roll": -0.0,
+        "r_hip_yaw": 0.0,
+        "r_knee": 67.3,
+        "r_ankle_pitch": -25.1
+      }
+    },
+    {
+      "t": 8.1,
+      "joints_deg": {
+        "l_hip_pitch": -48.2,
+        "l_hip_roll": -0.0,
+        "l_hip_yaw": 0.0,
+        "l_knee": 67.3,
+        "l_ankle_pitch": -25.1,
+        "r_hip_pitch": -48.2,
+        "r_hip_roll": -0.0,
+        "r_hip_yaw": 0.0,
+        "r_knee": 67.3,
+        "r_ankle_pitch": -25.1
+      }
+    },
+    {
+      "t": 9.6,
+      "joints_deg": {
+        "l_hip_pitch": -74.4,
+        "l_hip_roll": -0.0,
+        "l_hip_yaw": 0.0,
+        "l_knee": 96.5,
+        "l_ankle_pitch": -36.1,
+        "r_hip_pitch": -74.4,
+        "r_hip_roll": -0.0,
+        "r_hip_yaw": 0.0,
+        "r_knee": 96.5,
+        "r_ankle_pitch": -36.1
+      }
+    },
+    {
+      "t": 10.6,
+      "joints_deg": {
+        "l_hip_pitch": -20.6,
+        "l_hip_roll": -0.0,
+        "l_hip_yaw": 0.0,
+        "l_knee": 36.2,
+        "l_ankle_pitch": -15.6,
+        "r_hip_pitch": -20.6,
+        "r_hip_roll": -0.0,
+        "r_hip_yaw": 0.0,
+        "r_knee": 36.2,
+        "r_ankle_pitch": -15.6
+      }
+    },
+    {
+      "t": 11.6,
+      "joints_deg": {
+        "l_hip_pitch": -56.2,
+        "l_hip_roll": -0.0,
+        "l_hip_yaw": 0.0,
+        "l_knee": 41.1,
+        "l_ankle_pitch": -11.8,
+        "r_hip_pitch": -56.2,
+        "r_hip_roll": -0.0,
+        "r_hip_yaw": 0.0,
+        "r_knee": 41.1,
+        "r_ankle_pitch": -11.8
+      }
+    },
+    {
+      "t": 13.0,
+      "note": "standing again"
+    }
+  ],
+  "reward_weights": {
+    "joint_tracking": 3.0,
+    "torso_orientation": 2.0,
+    "torso_height": 1.0,
+    "balance": 1.0,
+    "feet_contact": 2.0,
+    "final_stand": 2.0,
+    "joint_torques": 5e-05,
+    "foot_slip": 3.0
+  }
+}

@@ -26,6 +26,7 @@ DIR = Path(__file__).parent / "qdd_biped"
 XML = DIR / "qdd_biped_v2.xml"
 ARMS_JSON = DIR / "v2_arms.json"
 JUMP_SPEC = "hop_v2"  # skills/hop_v2.json
+DANCE_SPEC = "dance"  # skills/dance.json, its table and its arms (scripts/qdd_v2_dance.py)
 HAS_JUMP = not V2 or (DIR / "skills" / f"{JUMP_SPEC}.json").exists()
 GETUP_DEMO_NPZ, GETUP_ROLL_NPZ, GETUP_STATES_NPZ = (DIR / f"getup_{n}_v2.npz" for n in ("demo", "roll", "states"))
 GETUP_FALLS_NPZ = DIR / "getup_falls_v2.npz"  # scripts/qdd_getup_states.py, what the search starts from
@@ -96,11 +97,16 @@ BUS_LIMIT_A = 30.0  # one string of P30B cells
 
 SHOULDER_RANGE = (-math.pi, math.radians(30.0))  # - = forward / up
 ELBOW_RANGE = (0.0, math.radians(120.0))
+# The arm's sideways joint (rc.add_arm_side_joints), only in the tasks that move it: as the other two of the arm
+ARM_SIDE = ("el05", 1.0, 25.0, 0.1, 6.0)
+ARM_SIDE_ARMATURE = (0.0007, 0.0084)
+ARM_SIDE_RANGE = (math.radians(-28.0), math.radians(100.0))  # + = outward
 KNEE_MAX_DEG = 110.0  # no pose dependence: nothing is behind the hip
 
 
 def joint(name: str) -> tuple:
-    return JOINTS[name.split("_", 1)[1]]
+    j = name.split("_", 1)[1]
+    return ARM_SIDE if j == "shoulder_roll" else JOINTS[j]
 
 
 def armature(name: str) -> float:

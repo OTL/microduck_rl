@@ -182,7 +182,7 @@ def make_qdd_biped_skill_env_cfg(spec_path=None, play: bool = False) -> ManagerB
 
     cfg = make_qdd_biped_velocity_env_cfg(play=play)
     cfg.episode_length_s = total + SETTLE_EXTRA_S
-    if jump:
+    if jump or ff:
         _make_jump_physics(cfg, spec, play)
     elif abs(spec["policy_dt_s"] - cfg.sim.mujoco.timestep * cfg.decimation) > 1e-9:
         cfg.decimation = int(round(spec["policy_dt_s"] / cfg.sim.mujoco.timestep))
@@ -261,7 +261,7 @@ def make_qdd_biped_skill_env_cfg(spec_path=None, play: bool = False) -> ManagerB
 
     # --- Terminations ------------------------------------------------------------------
     cfg.terminations["fell_over"].params["limit_angle"] = math.radians(FALL_TILT_DEG)
-    if qdd_v2.V2 and jump:
+    if qdd_v2.V2 and (jump or ff):
         cfg.terminations["torso_low"].params["minimum_height"] = 0.25  # its crouch goes to 0.32 m
     cfg.terminations["skill_done"] = TerminationTermCfg(
         func=microduck_mdp.skill_done, time_out=True, params={"command_name": "skill"}
@@ -270,7 +270,7 @@ def make_qdd_biped_skill_env_cfg(spec_path=None, play: bool = False) -> ManagerB
     # --- Events / curricula -------------------------------------------------------------
     if "push_robot" in cfg.events:
         cfg.events["push_robot"].params["velocity_range"] = {"x": PUSH_RANGE, "y": PUSH_RANGE}
-    if jump and not play:
+    if (jump or ff) and not play:
         _add_jump_events(cfg)
     cfg.curriculum = {}
     if ff and not play:
@@ -303,8 +303,9 @@ def _make_reference_action(cfg: ManagerBasedRlEnvCfg, spec: dict, play: bool) ->
     sk = cfg.commands["skill"]
     sk.rsi_jump_fraction = 0.0  # mid-push / mid-flight states do not match the feed-forward
     if not play:
-        push0 = _push_start(spec)
         sk.rsi_fraction = REF_RSI_FRACTION
+    if not play and spec.get("flight") is not None:
+        push0 = _push_start(spec)
         sk.rsi_focus_window = (push0 - REF_RSI_FOCUS_LEAD_S, push0 - 0.02)
         sk.rsi_focus_fraction = REF_RSI_FOCUS_FRACTION
     r = cfg.rewards
