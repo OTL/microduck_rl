@@ -108,8 +108,8 @@ def smooth(x, t, s=0.03):
 
 
 class Body:
-    def __init__(self):
-        self.r = r = C.Robot("")
+    def __init__(self, mjcf=""):
+        self.r = r = C.Robot(mjcf)
         self.m, self.d = r.m, mujoco.MjData(r.m)
         self.feet = [self.m.site(f"{s}_foot_site").id for s in "lr"]
         self.stand = r.stand.copy()

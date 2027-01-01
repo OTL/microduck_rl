@@ -9649,8 +9649,9 @@ class SkillReferenceJointPositionAction(_JointAction):
         # joints the table does not have (the arms, tasks/qdd_biped_arms.py): reference = the
         # default pose at rest (q = default, dq = tau_ff = 0) and the full residual.
         names = list(self._target_names)
-        known = [k for k, nm in enumerate(names) if nm in QDD_JOINT_NAMES]
-        order = [QDD_JOINT_NAMES.index(names[k]) for k in known]
+        columns = list(table.get("joint_names", QDD_JOINT_NAMES))
+        known = [k for k, nm in enumerate(names) if nm in columns]
+        order = [columns.index(names[k]) for k in known]
         default = self._entity.data.default_joint_pos[0, self._target_ids].detach().cpu().numpy()
         f = lambda a: torch.tensor(np.asarray(a, dtype=np.float32), device=self.device)  # noqa: E731
 

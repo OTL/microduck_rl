@@ -97,11 +97,16 @@ BUS_LIMIT_A = 30.0  # one string of P30B cells
 
 SHOULDER_RANGE = (-math.pi, math.radians(30.0))  # - = forward / up
 ELBOW_RANGE = (0.0, math.radians(120.0))
+# The arm's sideways joint (rc.add_arm_side_joints), only in the tasks that move it: as the other two of the arm
+ARM_SIDE = ("el05", 1.0, 25.0, 0.1, 6.0)
+ARM_SIDE_ARMATURE = (0.0007, 0.0084)
+ARM_SIDE_RANGE = (math.radians(-28.0), math.radians(100.0))  # + = outward
 KNEE_MAX_DEG = 110.0  # no pose dependence: nothing is behind the hip
 
 
 def joint(name: str) -> tuple:
-    return JOINTS[name.split("_", 1)[1]]
+    j = name.split("_", 1)[1]
+    return ARM_SIDE if j == "shoulder_roll" else JOINTS[j]
 
 
 def armature(name: str) -> float:

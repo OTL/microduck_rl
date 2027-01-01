@@ -962,6 +962,30 @@ if _qdd_v2.V2 and (_qdd_v2.DIR / "skills" / f"{_qdd_v2.DANCE_SPEC}.json").exists
         runner_cls=QddDanceRealOnPolicyRunner,
     )
 
+if _qdd_v2.V2:
+    from . import qdd_biped_track as _track
+
+    class QddTrackOnPolicyRunner(QddJumpRealOnPolicyRunner):
+        def save(self, path: str, infos=None):
+            MicroduckOnPolicyRunner.save(self, path, infos)
+            _attach_onnx_metadata(self, path, _track.track_policy_io_onnx_metadata, "policy_io (track)")
+
+    _track_rl = _arms_rl(QddJumpRlCfg, experiment_name=_track.EXPERIMENT, run_name=_track.EXPERIMENT)
+    register_mjlab_task(
+        task_id=_track.TASK_ID,
+        env_cfg=_track.make_qdd_biped_track_env_cfg(),
+        play_env_cfg=_track.make_qdd_biped_track_env_cfg(play=True),
+        rl_cfg=replace(
+            _track_rl,
+            max_iterations=_track.ITERATIONS,
+            actor=replace(
+                _track_rl.actor, distribution_cfg={**_track_rl.actor.distribution_cfg, "init_std": _track.INIT_STD}
+            ),
+            algorithm=replace(_track_rl.algorithm, gamma=0.99, entropy_coef=0.005),
+        ),
+        runner_cls=QddTrackOnPolicyRunner,
+    )
+
 # mochi v2.0 (robot/qdd_v2.py): the same tasks on the v2.0 body under their own ids. They exist only while the
 # switch is on, which an id ending in "-MochiV2" on the command line does.
 if _qdd_v2.V2:
@@ -976,6 +1000,7 @@ if _qdd_v2.V2:
         _QDD_GETUP_REAL_TASK_ID,
         _QDD_JUMP_REAL_TASK_ID,
         _QDD_DANCE_REAL_TASK_ID,
+        _track.TASK_ID,
         *_QDD_QUIET_TASK_IDS,
         _stairs.TASK_ID,
     ):

@@ -21,10 +21,12 @@ from mjlab.envs import ManagerBasedRlEnv
 from mjlab.tasks.registry import load_env_cfg
 
 import mjlab_microduck.tasks  # noqa: F401
+from mjlab_microduck.robot.qdd_biped_constants import QDD_ARM_SIDE_JOINTS
 from mjlab_microduck.robot.qdd_v2 import TASK_SUFFIX
 from mjlab_microduck.tasks import qdd_biped_real as R
 from mjlab_microduck.tasks import qdd_biped_real_skills as S
 from mjlab_microduck.tasks import qdd_biped_stairs as T
+from mjlab_microduck.tasks import qdd_biped_track as K
 from mjlab_microduck.tasks.mdp import qdd_feed_forward_gain
 
 
@@ -36,6 +38,8 @@ def policy_io(task: str) -> dict:
         return S.build_jump_real_policy_io()
     if task == S.DANCE_REAL_TASK_ID:
         return S.build_dance_real_policy_io()
+    if task == K.TASK_ID:
+        return K.build_track_policy_io()
     if task == T.TASK_ID:
         return T.build_stairs_policy_io()
     return R.build_real_policy_io(task)
@@ -78,6 +82,10 @@ def main() -> None:
     term = env.action_manager.get_term("joint_pos")
     data = term._entity.data
     ids = term._target_ids
+    order = list(term._target_names)
+    if hasattr(term, "side_ids"):  # joints of the table only: the controller drives them too
+        ids = torch.cat([ids, term.side_ids])
+        order += list(QDD_ARM_SIDE_JOINTS)
     from mjlab.utils.lab_api.math import quat_apply_inverse
 
     sub: list[dict] = []
@@ -122,7 +130,7 @@ def main() -> None:
         name = sess.get_inputs()[0].name
         policy = lambda x: sess.run(None, {name: x})[0]
     obs, _ = env.reset()
-    walk = base not in (S.GETUP_REAL_TASK_ID, S.JUMP_REAL_TASK_ID, S.DANCE_REAL_TASK_ID)
+    walk = base not in (S.GETUP_REAL_TASK_ID, S.JUMP_REAL_TASK_ID, S.DANCE_REAL_TASK_ID, K.TASK_ID)
     if base == S.GETUP_REAL_TASK_ID:
         ev = env.event_manager.get_term_cfg("reset_getup").func
 
@@ -164,7 +172,7 @@ def main() -> None:
         "physics_dt": env.physics_dt,
         "decimation": d,
         "twist": list(a.twist) if walk else [0.0, 0.0, 0.0],
-        "joint_order": list(term._target_names),
+        "joint_order": order,
         "policy_io": policy_io(a.task),
         "steps": steps,
         "substeps": sub[: len(steps) * d],
