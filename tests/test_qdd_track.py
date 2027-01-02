@@ -78,7 +78,7 @@ def test_track_task(robot, steps):
 
 
 def test_the_toes_of_v11_do_not_turn_out_too_far():
-    """behind the hips the brackets of the two roll motors meet when both hip yaws together turn out by 18 deg"""
+    """behind the hips the covers of the two roll motors meet when both hip yaws together turn out by 21 deg"""
     d = os.path.join(os.path.dirname(__file__), "../src/mjlab_microduck/robot/qdd_biped/skills/shuffle.npz")
     f = np.load(d)
     q = {str(n): f["q"][:, j] for j, n in enumerate(f["joint_names"])}

@@ -85,7 +85,7 @@ if not rc.V2:  # 0.56 x the legs
     PUSH = (-0.2, 0.2)
     LOST_TORSO_Z, LOST_FOOT_Z = 0.07, 0.08
     STD |= dict(body_pos=0.07, body_lin_vel=0.45, root_pos=0.2)
-# v1.1: behind the hips the brackets of the two roll motors meet when both hip yaws together turn out by 18 deg (CAD,
+# v1.1: behind the hips the covers of the two roll motors meet when both hip yaws together turn out by 21 deg (CAD,
 # 2027-01-02). The collision shapes here let 27 deg pass. rad, per rad^2
 TOES_OUT, TOES_OUT_WEIGHT = None if rc.V2 else math.radians(14.0), -100.0
 ANKLE_TORQUE_WEIGHT = 0.0 if rc.V2 else -0.02  # per (N m)^2: the table alone asks for twice the rating of the GIM3510-8
