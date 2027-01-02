@@ -112,6 +112,17 @@ def roty(a):
     return np.moveaxis(np.array([[c, o, s], [o, o + 1, o], [-s, o, c]]), (0, 1), (-2, -1))
 
 
+# v1.1: the motor of the elbow passes the bracket of the hip yaw motor and the plug of the hip pitch motor within mm, and
+# the collision shapes of the training have neither. Boxes around these parts [mm, axes of the link, left side], from the CAD.
+ARM_GUARDS = {
+    "elbow_motor": ("upper_arm", (-23, 15.5, -122.9), (23, 68.5, -77.1)),
+    "yaw_bracket_top": ("hip_yaw_link", (-94, -46, -12), (17, 46, 0)),
+    "yaw_bracket_back": ("hip_yaw_link", (-95.5, -46, -110), (-74, 46, 0)),
+    "pitch_plug": ("hip_roll_link", (10.3, 39.5, 10.3), (44.5, 54.5, 44.5)),
+}
+ARM_KEEP = 0.013  # m, wanted between them
+
+
 class Arms:
     """shoulder pitch, opening and elbow of one side from where the person's elbow and hand are"""
 
@@ -192,6 +203,18 @@ def side_spec():
 
     spec = R._real_spec(lambda: (rc.add_arm_side_joints if rc.V2 else lambda s: s)(rc.get_qdd_biped_getup_arms_spec()), 0.0, free_arms=True)
     spec.worldbody.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[5, 5, 0.1], friction=[1, 0.005, 0.0001])
+    for s, sg in (("l", 1), ("r", -1)) if not rc.V2 else ():
+        for n, (body, lo, hi) in ARM_GUARDS.items():
+            lo, hi = np.array(lo) / 1e3, np.array(hi) / 1e3
+            c = (lo + hi) / 2 * [1, sg, 1]
+            g = dict(name=f"{s}_{n}", pos=c, contype=0, conaffinity=0, mass=0)
+            if n == "elbow_motor":
+                y = np.array([0, (hi[1] - lo[1]) / 2, 0])
+                g = {**g, "type": mujoco.mjtGeom.mjGEOM_CYLINDER, "fromto": np.r_[c - y, c + y], "size": [(hi[0] - lo[0]) / 2, 0, 0]}
+                del g["pos"]
+            else:
+                g |= dict(type=mujoco.mjtGeom.mjGEOM_BOX, size=(hi - lo) / 2)
+            spec.body(f"{s}_{body}").add_geom(**g)
     spec.compile()
     return spec
 
@@ -337,6 +360,40 @@ def targets(b, csv, g1, t0, t1):
         yaw=fy, pitch=fp, down=down, firm=smooth(down.astype(float), DT, 0.03),
         arm=smooth(home + w[:, None] * (at(A) - home), DT, 0.045),
     )  # fmt: skip
+
+
+def clear_arms(b, T, Q):
+    """v1.1: turns the shoulders away where the elbow motor comes closer than ARM_KEEP to the hip: the path through
+    (time, shoulder angle) with the least of too close + away from the dancer + sudden (dynamic programming)"""
+    m, d = b.m, b.d
+    off = np.radians(np.arange(-30, 31, 2.0))
+    arm = T["arm"].copy()
+    for i, s in enumerate("lr"):
+        a = m.geom(f"{s}_elbow_motor").id
+        others = [m.geom(f"{s}_{n}").id for n in ARM_GUARDS if n != "elbow_motor"]
+        j = m.joint(f"{s}_shoulder_pitch").qposadr[0]
+        cost = np.zeros((len(Q), len(off)))
+        for k in range(len(Q)):
+            d.qpos[:] = Q[k]
+            for n, x in enumerate(off):
+                d.qpos[j] = np.clip(arm[k, 2 * i] + x, ARM_LO[0], ARM_HI[0])
+                mujoco.mj_kinematics(m, d)
+                gap = min(mujoco.mj_geomDistance(m, d, a, o, ARM_KEEP, None) for o in others)
+                cost[k, n] = 30 * (1 - gap / ARM_KEEP) ** 2
+        cost += T["w"][:, None] * (off / D(10)) ** 2 + (1 - T["w"][:, None]) * 1e3 * (off != 0)
+        step = ((off[:, None] - off[None]) / DT / 4.0) ** 2  # rad/s
+        best, back = cost[0], np.zeros(cost.shape, int)
+        for k in range(1, len(Q)):
+            c = best[None] + step
+            back[k] = c.argmin(1)
+            best = cost[k] + c.min(1)
+        n = int(best.argmin())
+        path = np.zeros(len(Q))
+        for k in range(len(Q) - 1, -1, -1):
+            path[k] = off[n]
+            n = back[k, n]
+        arm[:, 2 * i] = np.clip(arm[:, 2 * i] + smooth(path[:, None], DT, 0.04)[:, 0], ARM_LO[0], ARM_HI[0])
+    return arm
 
 
 def solve(b, T, com, it=6):
@@ -515,6 +572,10 @@ def build(csv, g1, t0, t1, rounds=3, log=print):
     com[:, 0] += T["w"] * (b.mid[0] - com0[0])
     for n in range(rounds + 1):
         Q, err = solve(b, T, com)
+        if n == 0 and not rc.V2:
+            arm = clear_arms(b, T, Q)
+            log(f"shoulders turned away by at most {np.degrees(np.abs(arm - T['arm']).max()):.0f} deg")
+            T["arm"] = arm
         D_ = dynamics(b, t, Q, T["down"])
         s, out = shift(t, D_[3], D_[5], COM_Z)
         now = np.array([np.linalg.norm(z - _hull_project(z, h, 0.0)) for z, h in zip(D_[3], D_[5])])
