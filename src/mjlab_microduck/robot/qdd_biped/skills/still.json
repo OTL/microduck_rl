@@ -1,0 +1,31 @@
+{
+  "schema_version": 2,
+  "name": "still",
+  "description": "v1.1 が 1 秒まっすぐ立っているだけ。人の踊りの課題（tasks/qdd_biped_track.py）の土台で、これだけでは学習しない。",
+  "duration_s": 1.0,
+  "settle_s": 1.0,
+  "interpolation": "pchip",
+  "policy_rate_hz": 50,
+  "support": "both_feet",
+  "reference_table": "still_ref.json",
+  "keyframes": [
+    {
+      "t": 0.0,
+      "note": "standing"
+    },
+    {
+      "t": 1.0,
+      "note": "standing"
+    }
+  ],
+  "reward_weights": {
+    "joint_tracking": 3.0,
+    "torso_orientation": 2.0,
+    "torso_height": 1.0,
+    "balance": 1.0,
+    "feet_contact": 2.0,
+    "final_stand": 2.0,
+    "joint_torques": 5e-05,
+    "foot_slip": 3.0
+  }
+}

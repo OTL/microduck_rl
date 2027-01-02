@@ -83,7 +83,7 @@ def main() -> None:
     data = term._entity.data
     ids = term._target_ids
     order = list(term._target_names)
-    if hasattr(term, "side_ids"):  # joints of the table only: the controller drives them too
+    if len(getattr(term, "side_ids", ())):  # joints of the table only: the controller drives them too
         ids = torch.cat([ids, term.side_ids])
         order += list(QDD_ARM_SIDE_JOINTS)
     from mjlab.utils.lab_api.math import quat_apply_inverse

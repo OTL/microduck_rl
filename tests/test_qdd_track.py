@@ -1,10 +1,13 @@
-"""The dance of v2.0 after a person's (Mjlab-Track-Bling-QddBipedArmsReal-MochiV2). In a subprocess: v2.0 is a switch
-of the package."""
+"""The dances after a person's: v2.0 Mjlab-Track-Bling-QddBipedArmsReal-MochiV2, v1.1 Mjlab-Track-Shuffle-QddBipedArmsReal.
+In a subprocess: v2.0 is a switch of the package."""
 
 import json
 import os
 import subprocess
 import sys
+
+import numpy as np
+import pytest
 
 CODE = """
 import json, torch, mjlab.tasks
@@ -12,7 +15,7 @@ from mjlab.envs import ManagerBasedRlEnv
 from mjlab.tasks.registry import load_env_cfg
 from mjlab_microduck.robot import qdd_biped_constants as rc
 from mjlab_microduck.tasks import qdd_biped_track as K
-T = K.TASK_ID + "-MochiV2"
+T = K.TASK_ID + ("-MochiV2" if rc.V2 else "")
 cfg = load_env_cfg(T)
 cfg.scene.num_envs = 32
 cfg.observations["actor"].enable_corruption = False
@@ -34,7 +37,7 @@ step = env.reward_manager._step_reward.mean(0)
 out["rew"] = dict(zip(env.reward_manager.active_terms, step.tolist()))
 out["weights"] = {k: v.weight for k, v in cfg.rewards.items()}
 side = act.side_ids
-out["side"] = float((rob.data.joint_pos_target[:, side] + rob.data.encoder_bias[:, side] - act.side_q[(k + 1) * act._dec - 1]).abs().median())
+out["side"] = 0.0 if not len(side) else float((rob.data.joint_pos_target[:, side] + rob.data.encoder_bias[:, side] - act.side_q[(k + 1) * act._dec - 1]).abs().median())
 io = K.build_track_policy_io()
 a = io["actuators"]
 out["kp"] = dict(zip(a["joint_order"], a["kp_nm_per_rad"]))
@@ -47,33 +50,43 @@ print("OUT" + json.dumps(out))
 """
 
 
-def test_track_task():
-    env = os.environ | {"CUDA_VISIBLE_DEVICES": "", "QDD_ROBOT": "v2"}
+@pytest.mark.parametrize("robot, steps", [("v2", 810), ("v1", 800)])
+def test_track_task(robot, steps):
+    env = os.environ | {"CUDA_VISIBLE_DEVICES": "", "QDD_ROBOT": robot}
     r = subprocess.run([sys.executable, "-W", "ignore", "-c", CODE], env=env, capture_output=True, text=True)
     lines = [x for x in r.stdout.splitlines() if x.startswith("OUT")]
     assert lines, r.stderr[-2000:]
     got = json.loads(lines[0][3:])
     assert got["obs"] == got["io_obs"] == 81 and got["act"] == 14
-    assert got["n"] == got["steps"] == 810
+    assert got["n"] == got["steps"] == steps
     assert got["inside"] > 15 and got["start_err"] < 0.1  # rad (reset noise)
     assert got["ref_err"] < 1e-5  # the policy sees the row of the table of now
     assert got["body_err"] < 0.12 and got["place_err"] < 0.02  # m: a start inside the dance is on the motion
     assert got["side"] < 0.02  # the sideways joints follow the table
     assert all(0.6 < x < 0.95 for x in got["down"])  # steps with both feet
     assert {k: v for k, v in got["train_kp"].items() if "roll" not in k or "hip" in k} == got["kp"]
-    assert got["table"][-2:] == ["l_shoulder_roll", "r_shoulder_roll"]
+    side = ["l_shoulder_roll", "r_shoulder_roll"]
+    assert got["table"][-2:] == side if robot == "v2" else len(got["table"]) == 14
     assert got["last"]["source"] == "skill_reference" and got["last"]["start"] == 53 and got["last"]["size"] == 28
     good = ("body_pos", "body_ori", "body_lin_vel", "body_ang_vel", "root_pos", "root_ori")
     good += ("joint_tracking", "arm_tracking", "feet_contact", "final_stand")
     for name, w in got["weights"].items():
         assert (w > 0) == (name in good), name
         assert got["rew"][name] * w >= 0, name
+    if robot == "v1":
+        assert got["rew"]["toes_out"] > -0.1 and "toes_out" in got["weights"]
+
+
+def test_the_toes_of_v11_do_not_turn_out_too_far():
+    """behind the hips the covers of the two roll motors meet when both hip yaws together turn out by 21 deg"""
+    d = os.path.join(os.path.dirname(__file__), "../src/mjlab_microduck/robot/qdd_biped/skills/shuffle.npz")
+    f = np.load(d)
+    q = {str(n): f["q"][:, j] for j, n in enumerate(f["joint_names"])}
+    assert np.degrees(q["l_hip_yaw"] - q["r_hip_yaw"]).max() < 15.0
 
 
 def test_the_skill_files_are_in_git():
     """*.npz is ignored here: a motion that only exists on this disk passes every other check (robo L305)"""
-    import pytest
-
     d = os.path.join(os.path.dirname(__file__), "../src/mjlab_microduck/robot/qdd_biped/skills")
     r = subprocess.run(["git", "ls-files"], cwd=d, capture_output=True, text=True)
     if r.returncode or not r.stdout:
