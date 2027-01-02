@@ -1,4 +1,4 @@
-"""Motion capture -> mochi v2.0, with the steps: a dance recorded as joint angles of a Unitree G1 (CSV: root position [m],
+"""Motion capture -> mochi v2.0 (or v1.1 with QDD_ROBOT=v1), with the steps: a dance recorded as joint angles of a Unitree G1 (CSV: root position [m],
 root quaternion wxyz, dof_<joint>(rad)) becomes the motion of the robot, its torques and the files of the skill.
 
 1. what the dancer does: torso orientation, hip height, where the feet are and when they are up, elbows and hands;
@@ -34,14 +34,26 @@ from mjlab_microduck.robot import qdd_biped_constants as rc  # noqa: E402
 
 D = math.radians
 DT = 0.02
-LEG = 0.466 / 0.6  # leg length of v2.0 / G1
+LEG = (0.466 if rc.V2 else 0.26) / 0.6  # leg length of the robot / G1
 HIP_DOWN = 0.012  # m: the knees stay bent
+STANCE_MIN = 0.0 if rc.V2 else 0.11  # m between the middles of the feet, sideways (v1.1: the shanks meet before)
+FOOT_GAP = 0.0 if rc.V2 else 0.014  # m between the soles seen from above
+SOLE = (0.075, 0.035)  # m, half (v1.1)
+TOES_OUT = None if rc.V2 else D(12)  # rad, both hip yaws together: behind the hips the brackets of the roll motors meet at 18 deg
+LIFT_SOFT, LIFT_MAX = (9.0, 9.0) if rc.V2 else (0.05, 0.10)  # m: lifts above the first are pressed together below the second
+COM_Z = 0.45 if rc.V2 else 0.29  # m
+ARM_LINKS = (0.165, 0.2) if rc.V2 else (rc.ARM_UPPER, rc.ARM_LENGTH - rc.ARM_UPPER)  # m
+ARM_JOINTS = ("shoulder_pitch", "shoulder_roll", "elbow") if rc.V2 else ("shoulder_pitch", "elbow")
 WIDTH_GAIN = 0.5  # of the dancer's stance width, around the robot's own
 LEAD, TAIL = 1.0, 1.0  # s from standing into the dance and back
 LIFT_Z, LIFT_V = 0.014, 0.35  # the dancer's foot is up: toes higher than this [m] or faster than this [m/s]
 PITCH_GAIN = 0.7  # of the heel lifts
-TOE_G1, TOE = np.array([0.12, 0.0, -0.035]), 0.095  # tip of the sole from the ankle of the G1 / from the foot site of v2.0
+TOE_G1, TOE = np.array([0.12, 0.0, -0.035]), 0.095  # tip of the sole from the ankle of the G1 / from the foot site
+if not rc.V2:
+    TOE = 0.07
 ARM_LO, ARM_HI = np.array([-3.05, D(6), 0.03]), np.array([0.49, D(98), 2.05])  # pitch, opening, elbow
+if not rc.V2:  # the arm swings in one plane
+    ARM_LO, ARM_HI = np.array([-1.35, 0.03]), np.array([2.1, 2.3])
 G = 9.81
 
 
@@ -110,13 +122,14 @@ class Arms:
 
     def solve(self, side, upper, fore):
         m, d, sg = self.m, self.d, 1 if side == "l" else -1
-        qa = [m.joint(f"{side}_{j}").qposadr[0] for j in ("shoulder_pitch", "shoulder_roll", "elbow")]
+        qa = [m.joint(f"{side}_{j}").qposadr[0] for j in ARM_JOINTS]
         sh, el, hand = m.site(f"{side}_shoulder_site").id, m.site(f"{side}_elbow_site").id, m.body(f"{side}_forearm").id
-        L1, L2 = 0.165, 0.2
-        out, x = np.zeros((len(upper), 3)), None
+        L1, L2 = ARM_LINKS
+        out, x = np.zeros((len(upper), len(qa))), None
+        sign = np.array([1, sg, 1.0] if len(qa) == 3 else [1, 1.0])
 
         def f(x, k, prev):
-            d.qpos[qa] = [x[0], sg * x[1], x[2]]
+            d.qpos[qa] = sign * x
             mujoco.mj_kinematics(m, d)
             s, e = d.site_xpos[sh], d.site_xpos[el]
             h = d.xpos[hand] + d.xmat[hand].reshape(3, 3) @ [0, 0, -L2]
@@ -126,6 +139,7 @@ class Arms:
 
         for k in range(len(upper)):
             starts = [x] if x is not None else [np.array(a) for a in ((0, 0.3, 1), (-1.5, 0.3, 1), (-2.5, 0.5, 1), (0, 1.2, 1))]
+            starts = [np.r_[a[0], a[-1]] for a in starts] if len(qa) == 2 and x is None else starts
             x = min(
                 (least_squares(f, np.clip(a, ARM_LO + 1e-3, ARM_HI - 1e-3), bounds=(ARM_LO, ARM_HI), args=(k, x), xtol=1e-5) for a in starts),
                 key=lambda s: s.cost,
@@ -135,6 +149,10 @@ class Arms:
 
 
 # --- the robot ---------------------------------------------------------------------------------------------------
+SIDE = tuple(rc.QDD_ARM_SIDE_JOINTS) if rc.V2 else ()
+SIDE_HOME = [rc.ARM_SIDE_HOME, -rc.ARM_SIDE_HOME][: len(SIDE)]
+
+
 class MocapBody(K.Body):
     """scripts/qdd_v2_dance.py Body with the arms' sideways joints"""
 
@@ -143,17 +161,22 @@ class MocapBody(K.Body):
             f = Path(d) / "robot.xml"
             f.write_text(side_spec().to_xml())
             super().__init__(str(f))
-        self.qs, self.vs = (np.array([getattr(self.m.joint(n), a)[0] for n in rc.QDD_ARM_SIDE_JOINTS]) for a in ("qposadr", "dofadr"))
-        self.arm_q = np.array([self.m.joint(f"{s}_{j}").qposadr[0] for s in "lr" for j in ("shoulder_pitch", "shoulder_roll", "elbow")])
+        self.qs, self.vs = (np.array([getattr(self.m.joint(n), a)[0] for n in SIDE], dtype=int) for a in ("qposadr", "dofadr"))
+        self.arm_q = np.array([self.m.joint(f"{s}_{j}").qposadr[0] for s in "lr" for j in ARM_JOINTS])
+        self.arm_sign = np.array([1, 1, 1, 1, -1, 1.0]) if rc.V2 else np.ones(4)
         self.leg_v = self.r.va[:10]
         d = self.d
-        d.qpos[self.qs] = [rc.ARM_SIDE_HOME, -rc.ARM_SIDE_HOME]
+        d.qpos[self.qs] = SIDE_HOME
         mujoco.mj_forward(self.m, d)
         c = []
         for s, i in zip("lr", self.feet):  # the corners of the sole in the axes of the foot site
             g = self.m.geom(f"{s}_foot_collision").id
-            a, n = self.m.mesh_vertadr[self.m.geom_dataid[g]], self.m.mesh_vertnum[self.m.geom_dataid[g]]
-            v = self.m.mesh_vert[a : a + n] @ d.geom_xmat[g].reshape(3, 3).T + d.geom_xpos[g] - d.site_xpos[i]
+            if self.m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX:
+                v = self.m.geom_size[g] * [[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+            else:
+                a, n = self.m.mesh_vertadr[self.m.geom_dataid[g]], self.m.mesh_vertnum[self.m.geom_dataid[g]]
+                v = self.m.mesh_vert[a : a + n]
+            v = v @ d.geom_xmat[g].reshape(3, 3).T + d.geom_xpos[g] - d.site_xpos[i]
             lo, hi = v.min(0), v.max(0)
             p = np.array([[x, y, lo[2]] for x in (lo[0], hi[0]) for y in (lo[1], hi[1])])
             c.append(p @ d.site_xmat[i].reshape(3, 3))
@@ -167,7 +190,7 @@ class MocapBody(K.Body):
 def side_spec():
     from mjlab_microduck.tasks import qdd_biped_real as R
 
-    spec = R._real_spec(lambda: rc.add_arm_side_joints(rc.get_qdd_biped_getup_arms_spec()), 0.0, free_arms=True)
+    spec = R._real_spec(lambda: (rc.add_arm_side_joints if rc.V2 else lambda s: s)(rc.get_qdd_biped_getup_arms_spec()), 0.0, free_arms=True)
     spec.worldbody.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[5, 5, 0.1], friction=[1, 0.005, 0.0001])
     spec.compile()
     return spec
@@ -176,6 +199,19 @@ def side_spec():
 def runs(mask):
     e = np.flatnonzero(np.diff(np.r_[0, mask.astype(int), 0]))
     return list(zip(e[::2], e[1::2]))
+
+
+def sole_gap(f, yaw, down_only=False):
+    """distance of the two soles seen from above [m], negative: how deep they overlap; rows of two rectangles"""
+    c = np.array([[1, 1], [1, -1], [-1, -1], [-1, 1]]) * SOLE
+    R = rotz(yaw)[:, :, :2, :2]
+    P = f[:, :, None, :2] + np.einsum("nfij,cj->nfci", R, c)
+    best = np.full(len(f), -9.0)
+    for i in (0, 1):  # separating axes: the largest gap along a side of either sole
+        for j in (0, 1):
+            a = np.einsum("nfci,ni->nfc", P, R[:, i, :, j])
+            best = np.maximum(best, np.maximum(a[:, 0].min(1) - a[:, 1].max(1), a[:, 1].min(1) - a[:, 0].max(1)))
+    return best
 
 
 def targets(b, csv, g1, t0, t1):
@@ -223,6 +259,15 @@ def targets(b, csv, g1, t0, t1):
     for i, sg in ((0, 1), (1, -1)):
         f[:, i] = mid * LEG + sg * ((half - base) * LEG * [1, WIDTH_GAIN, 0] + [0, 0.5 * own, 0])
         f[:, i, 2] = np.where(up[:, i], np.maximum(z[:, i] - 0.004, 0) * LEG, 0)
+        over = np.maximum(f[:, i, 2] - LIFT_SOFT, 0)
+        f[:, i, 2] -= over - (LIFT_MAX - LIFT_SOFT) * np.tanh(over / max(LIFT_MAX - LIFT_SOFT, 1e-9)) if LIFT_MAX > LIFT_SOFT else 0
+    if TOES_OUT:
+        out = np.maximum(fyaw[:, 0] - fyaw[:, 1] - TOES_OUT, 0)
+        fyaw = fyaw - 0.5 * out[:, None] * [1, -1]
+    if STANCE_MIN:  # in the robot's own direction; a crossed or a closed stance opens
+        ax = rotz(yaw - np.median(yaw) - ahead)[:, :2, 1]
+        gap = np.einsum("nj,nj->n", f[:, 0, :2] - f[:, 1, :2], ax)
+        f[:, :, :2] += 0.5 * np.maximum(STANCE_MIN - gap, 0)[:, None, None] * np.stack([ax, -ax], 1)
     ofs, oyaw = np.zeros((n, 2, 3)), np.zeros((n, 2))
     for i in (0, 1):
         ks, vs, ys = [], [], []
@@ -238,6 +283,16 @@ def targets(b, csv, g1, t0, t1):
         ofs[:, i] = np.stack([np.interp(np.arange(n), ks, np.array(vs)[:, j]) for j in range(3)], 1)
         oyaw[:, i] = np.interp(np.arange(n), ks, ys)
     f, fyaw = f + ofs, fyaw + oyaw
+    for _ in range(12 if FOOT_GAP else 0):  # soles that overlap go apart; one that is down moves as a whole
+        miss = np.maximum(FOOT_GAP - sole_gap(f, fyaw), 0)
+        if miss.max() < 1e-3:
+            break
+        for i, sg in ((0, 1), (1, -1)):
+            need = miss.copy()
+            for a, c in runs(~up[:, i]):
+                need[a:c] = 0 if a == 0 or c == n else miss[a:c].max()
+            air = smooth(np.array([need[max(0, k - 6) : k + 7].max() for k in range(n)]), h, 0.03)
+            f[:, i, :2] += (0.55 * sg * np.where(up[:, i], air, need))[:, None] * ax
     sway = (com[:, :2] - sole[:, :, :2].mean(1)) * LEG
     sway = sway - np.median(sway, 0) + f[:, :, :2].mean(1)
     hz = hip[:, 2] * LEG
@@ -248,7 +303,7 @@ def targets(b, csv, g1, t0, t1):
         u, w = P[f"{s}_elbow_link"] - P[f"{s}_shoulder_roll_link"], P[f"{s}_wrist_yaw_link"] - P[f"{s}_elbow_link"]
         u, w = (np.einsum("nji,nj->ni", R["torso_link"], v / np.linalg.norm(v, axis=1, keepdims=True))[::2] for v in (u, w))
         a = arm.solve(sd, u, w)
-        A.append(np.stack([np.interp(np.arange(n), np.arange(n)[::2], a[:, j]) for j in range(3)], 1))
+        A.append(np.stack([np.interp(np.arange(n), np.arange(n)[::2], a[:, j]) for j in range(a.shape[1])], 1))
     A = np.hstack(A)
     # rows every DT with the ends held, faded into the standing pose
     N = int(round((LEAD + TAIL + (n - 1) * h) / DT)) + 1
@@ -259,7 +314,7 @@ def targets(b, csv, g1, t0, t1):
     w = w**3 * (10 - 15 * w + 6 * w * w)
     down = at((~up).astype(float)) > 0.5
     fy = smooth(at(fyaw), DT, 0.03)
-    fp = smooth(at(pitch), DT, 0.03)
+    fp = smooth(w[:, None] * at(pitch), DT, 0.03)  # flat where the robot stands, also if the dancer is on the toes there
     tor = log3(at(chest))  # fade the rotation vector
     tor = smooth(w[:, None] * tor, DT, 0.05)
     Rt = np.zeros((N, 3, 3))
@@ -276,7 +331,7 @@ def targets(b, csv, g1, t0, t1):
     tip = np.array([TOE, 0, 0])
     foot += rotz(fy) @ tip - np.einsum("nfij,j->nfi", rotz(fy) @ roty(fp), tip)
     hipz = b.hip_z + smooth(w * (at(hz[:, None])[:, 0] - 0.0), DT, 0.05)
-    home = np.array([K.SH0, rc.ARM_SIDE_HOME, K.EL0] * 2)
+    home = np.array([K.SH0, *SIDE_HOME[:1], K.EL0] * 2)
     return dict(
         t=t, w=w, torso=Rt, foot=foot + [b.mid[0], b.mid[1], 0], hipz=hipz, sway=smooth(w[:, None] * at(sway), DT, 0.05),
         yaw=fy, pitch=fp, down=down, firm=smooth(down.astype(float), DT, 0.03),
@@ -301,8 +356,7 @@ def solve(b, T, com, it=6):
     Jp, Jr = np.zeros((3, m.nv)), np.zeros((3, m.nv))
     sg = np.array([1, -1])
     for k in range(N):
-        a = T["arm"][k]
-        d.qpos[b.arm_q] = np.r_[a[0], a[1], a[2], a[3], -a[4], a[5]]
+        d.qpos[b.arm_q] = b.arm_sign * T["arm"][k]
         ref = Q[k - 1, r.qa[:10]] if k else b.stand[:10]
         Rg = [rotz(np.array(T["yaw"][k, i])) @ roty(np.array(T["pitch"][k, i])) for i in (0, 1)]
         for n in range(it if k else 30):
@@ -338,6 +392,11 @@ def solve(b, T, com, it=6):
             add(q - ref, je, np.array([0.15, 0.15, 0.4, 0.15, 0.15] * 2))
             over = np.maximum(q - hi, 0) + np.minimum(q - lo, 0)
             add(over, je * (over != 0)[:, None], 20.0)
+            if TOES_OUT:
+                j = np.zeros((1, m.nv))
+                j[0, b.leg_v[[0, 5]]] = 1, -1
+                out = q[0] - q[5] - TOES_OUT - D(2)
+                add(max(out, 0), j * (out > 0), 20.0)
             e_, J_ = np.concatenate(e), np.vstack(J)[:, dof]
             dx = -np.linalg.solve(J_.T @ J_ + 1e-5 * np.eye(16), J_.T @ e_)
             dv = np.zeros(m.nv)
@@ -391,7 +450,7 @@ def dynamics(b, t, Q, down, mu=0.7):
         mujoco.mj_differentiatePos(m, V[k], (c - a) * dt, Q[a], Q[c])
     A = np.gradient(V, dt, axis=0)
     m.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_CONTACT) | int(mujoco.mjtDisableBit.mjDSBL_LIMIT)
-    tau, miss, zmp, load, hulls = np.zeros((n, 16)), np.zeros((n, 6)), np.zeros((n, 2)), np.zeros((n, 2)), []
+    tau, miss, zmp, load, hulls = np.zeros((n, 14 + len(SIDE))), np.zeros((n, 6)), np.zeros((n, 2)), np.zeros((n, 2)), []
     dirs = np.array([[mu, 0, 1], [-mu, 0, 1], [0, mu, 1], [0, -mu, 1.0]])
     W = np.array([1, 1, 1, 8, 8, 8.0])
     J = np.zeros((3, m.nv))
@@ -417,7 +476,7 @@ def dynamics(b, t, Q, down, mu=0.7):
         # pressure point: moment of the root wrench about the floor (free joint: force in world axes, torque in body axes)
         F = g[:3]
         M = d.xmat[r.torso].reshape(3, 3) @ g[3:6] + np.cross(d.qpos[:3], F)
-        zmp[k] = [-M[1] / F[2], M[0] / F[2]]
+        zmp[k] = np.array([-M[1], M[0]]) / max(F[2], 0.3 * G * b.m.body_subtreemass[1])
         hulls.append(pts[on][:, :2])
     return tau, V, miss, zmp, load, hulls
 
@@ -457,7 +516,7 @@ def build(csv, g1, t0, t1, rounds=3, log=print):
     for n in range(rounds + 1):
         Q, err = solve(b, T, com)
         D_ = dynamics(b, t, Q, T["down"])
-        s, out = shift(t, D_[3], D_[5], 0.45)
+        s, out = shift(t, D_[3], D_[5], COM_Z)
         now = np.array([np.linalg.norm(z - _hull_project(z, h, 0.0)) for z, h in zip(D_[3], D_[5])])
         log(f"round {n}: pressure point outside {1000 * now.mean():.1f} mm mean {1000 * now.max():.0f} max; com err {1000 * err[:, 0].mean():.1f}, "
             f"feet {1000 * err[:, 1:].mean():.1f} / {1000 * err[:, 1:].max():.0f} mm; after the shift {1000 * out.mean():.1f} / {1000 * out.max():.0f}, "
@@ -467,20 +526,25 @@ def build(csv, g1, t0, t1, rounds=3, log=print):
     return b, T, Q, err, D_
 
 
-def report(b, T, Q, D_):
-    from mjlab_microduck.robot import qdd_v2
+def limits(n):
+    """peak and continuous torque of a joint [N m]"""
+    if rc.V2:
+        mot, g, *_, peak = rc.qdd_v2.joint(n)[:5]
+        return peak, {"rs00": 5, "rs02": 6, "rs06": 11, "el05": 1.8}[mot] * g
+    return (11.0, 5.0) if re.search("hip|knee", n) else (rc.ANKLE_PEAK, 1.0)
 
+
+def report(b, T, Q, D_):
     tau, V, miss, zmp, load, _ = D_
     r, t = b.r, T["t"]
-    names = list(r.names) + list(rc.QDD_ARM_SIDE_JOINTS)
+    names = list(r.names) + list(SIDE)
     qa, va = np.r_[r.qa, b.qs], np.r_[r.va, b.vs]
-    rated = {"rs00": 5, "rs02": 6, "rs06": 11, "el05": 1.8}
     for j, n in enumerate(names):
-        mot, g, *_ = qdd_v2.joint(n)
+        peak, rate = limits(n)
         rng = b.m.joint(n).range
         q = np.degrees(Q[:, qa[j]])
         print(f"{n:17s} {q.min():6.1f}..{q.max():6.1f} deg ({math.degrees(rng[0]):.0f}..{math.degrees(rng[1]):.0f})  {np.abs(V[:, va[j]]).max():5.2f} rad/s  "
-              f"{np.abs(tau[:, j]).max():5.1f} Nm of {qdd_v2.joint(n)[4]:.0f}  rms {np.sqrt((tau[:, j] ** 2).mean()):4.1f} (rated {rated[mot] * g:.1f})")  # fmt: skip
+              f"{np.abs(tau[:, j]).max():5.1f} Nm of {peak:.0f}  rms {np.sqrt((tau[:, j] ** 2).mean()):4.1f} (rated {rate:.1f})")  # fmt: skip
     print(f"missing force {np.linalg.norm(miss[:, :3], axis=1).mean():.1f} N mean, moment {np.linalg.norm(miss[:, 3:], axis=1).mean():.2f} Nm mean {np.abs(miss[:, 3:]).max():.1f} max")
     up = ~T["down"]
     print(f"one foot up {100 * (up.sum(1) == 1).mean():.0f} %, both {100 * up.all(1).mean():.0f} %, steps {[len(runs(up[:, i])) for i in (0, 1)]}, lift {1000 * T['foot'][:, :, 2].max(0).round(3)} mm")
@@ -523,8 +587,8 @@ def export(b, T, Q, tau, name, source) -> Path:
     n = int(round(t[-1] / K.DT_TABLE))
     tt = np.arange(n + 1) * K.DT_TABLE
     tt[-1] = t[-1]
-    names = list(r.names) + list(rc.QDD_ARM_SIDE_JOINTS)
-    stand = np.r_[b.stand, rc.ARM_SIDE_HOME, -rc.ARM_SIDE_HOME]
+    names = list(r.names) + list(SIDE)
+    stand = np.r_[b.stand, SIDE_HOME]
     on = np.clip(np.minimum(tt, t[-1] - tt) / 0.4, 0, 1)
     on = (on * on * (3 - 2 * on))[:, None]
     q = CubicSpline(t, np.hstack([Q[:, r.qa], Q[:, b.qs]]))(tt)
@@ -532,7 +596,7 @@ def export(b, T, Q, tau, name, source) -> Path:
     q = stand + on * (np.clip(q, lim[:, 0] + D(2), lim[:, 1] - D(2)) - stand)
     dq = np.gradient(q, K.DT_TABLE, axis=0)
     dq[0] = dq[-1] = 0
-    peak = np.array([qdd_v2.joint(j)[4] for j in names])
+    peak = np.array([limits(j)[0] for j in names])
     ff = CubicSpline(t, smooth(tau, DT, 0.02))(tt)
     ff = on * np.clip(ff, -0.8 * peak, 0.8 * peak)
     ff[:, 10:] = 0  # the arms: none, as the controller's other skills

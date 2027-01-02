@@ -1,5 +1,6 @@
-"""mochi v2.0 dances what a person danced, steps included: ``Mjlab-Track-Bling-QddBipedArmsReal-MochiV2``
-(OTL 2027-01-01: "from public motion capture"; the song Bling-Bang-Bang-Born).
+"""mochi dances what a person danced, steps included: v2.0 ``Mjlab-Track-Bling-QddBipedArmsReal-MochiV2``
+(OTL 2027-01-01: "from public motion capture"; the song Bling-Bang-Bang-Born), v1.1
+``Mjlab-Track-Shuffle-QddBipedArmsReal`` (2027-01-02, a shuffle dance: its arms only swing forwards and back).
 
 The motion is skills/bling.npz from scripts/qdd_v2_mocap.py: legs, arms (with the arm's sideways joint, which no
 other task moves), torso and which foot is down, every 10 ms. Training is whole-body tracking as in BeyondMimic
@@ -43,19 +44,27 @@ from mjlab_microduck.tasks import mdp as M
 from mjlab_microduck.tasks import qdd_biped_real as R
 from mjlab_microduck.tasks import qdd_biped_real_skills as S
 
-TASK_ID = "Mjlab-Track-Bling-QddBipedArmsReal"  # v2.0 only
-EXPERIMENT = "qdd_track_bling"
-MOTION = "bling"
+MOTION = "bling" if rc.V2 else "shuffle"
+TASK_ID = f"Mjlab-Track-{MOTION.capitalize()}-QddBipedArmsReal"
+EXPERIMENT = f"qdd_track_{MOTION}"
+DESCRIPTION = {
+    "bling": "Bling-Bang-Bang-Born: a person's dance, 12 s with steps",
+    "shuffle": "shuffle dance: a person's, 12 s with steps",
+}
+SIDE_JOINTS = tuple(rc.QDD_ARM_SIDE_JOINTS) if rc.V2 else ()
 SETTLE_S = 2.0  # stands this long after the dance (robo L222)
 RESIDUAL_RAMP_S = (0.1, 0.4)  # as the other skills: 0.1 of the residual at first
 RESIDUAL_START = 0.1
 ITERATIONS = 3_000
-INIT_STD = 0.5  # of a residual of 0.25 rad
+INIT_STD = 0.5 if rc.V2 else 0.3  # of a residual of 0.25 rad
+# v1.1 (24 V): at the 20 A and 0.05 of the skills the bus current cost as much as the whole dance pays, with the table alone
+# (-2.8 per step). The controller limits at 42 A, the battery gives 30 A for long.
+BUS_COST = None if rc.V2 else (28.0, -0.02)  # A, per A^2 above
 
 # The ankle's rotor on the flex too, unlike the other tasks: with the heavy one (0.044 kg m2, 110 Nm/rad) it swings at 8 Hz
 # under the standing foot, and the policy of run 1 at 500 fed that on the controller until it fell (2027-01-01). kg m2 on the
 # link, stiffest and softest flex [Nm/rad] (robo walk_directions.py: 200 and 110)
-ANKLE_ROTOR = (0.002, 250.0, 90.0)
+ANKLE_ROTOR = (0.002, 250.0, 90.0) if rc.V2 else None  # v1.1's small motor swings at 50 Hz and more
 ANKLE_DELAY_S = (0.0025, 0.0075)  # the command's, next to the driver's in the rotor model; scripts/joint_response.py
 
 BODIES = tuple(["torso"] + [f"{s}_{b}" for s in "lr" for b in ("thigh", "shank", "foot", "upper_arm", "forearm")])
@@ -72,6 +81,14 @@ WEIGHTS = dict(
     arm_tracking=1.0, feet_contact=1.0, final_stand=1.0,
 )  # fmt: skip
 STD = dict(body_pos=0.12, body_ori=0.4, body_lin_vel=0.6, body_ang_vel=2.5, root_pos=0.3, root_ori=0.3, joint=0.2, arm=0.25)
+if not rc.V2:  # 0.56 x the legs
+    PUSH = (-0.2, 0.2)
+    LOST_TORSO_Z, LOST_FOOT_Z = 0.07, 0.08
+    STD |= dict(body_pos=0.07, body_lin_vel=0.45, root_pos=0.2)
+# v1.1: behind the hips the brackets of the two roll motors meet when both hip yaws together turn out by 18 deg (CAD,
+# 2027-01-02). The collision shapes here let 27 deg pass. rad, per rad^2
+TOES_OUT, TOES_OUT_WEIGHT = None if rc.V2 else math.radians(14.0), -100.0
+ANKLE_TORQUE_WEIGHT = 0.0 if rc.V2 else -0.02  # per (N m)^2: the table alone asks for twice the rating of the GIM3510-8
 FALL_TILT_DEG = 50.0  # of the torso; the controller stops there (robot.toml max_tilt_deg)
 SLIP_WEIGHT = -2.0
 ACTION_RATE_WEIGHT = -0.1
@@ -268,8 +285,8 @@ class TrackCommand(M.SkillClockCommand):
         tilt = RSI_TILT_NOISE * inside * u(n, 3)
         lean = quat_mul(quat_from_euler_xyz(tilt[:, 0], tilt[:, 1] + pitch, tilt[:, 2]), self.ref_root[k0, 3:])
         root[:, 3:7] = quat_mul(turn, lean)
-        root[:, 7:10] = quat_apply(turn, self.b_vel[k0, 0]) + RSI_VEL_NOISE * inside * u(n, 3)
-        ang = quat_apply(turn, self.b_ang[k0, 0]) + 2 * RSI_VEL_NOISE * inside * u(n, 3)
+        root[:, 7:10] = inside * quat_apply(turn, self.b_vel[k0, 0]) + RSI_VEL_NOISE * inside * u(n, 3)
+        ang = inside * quat_apply(turn, self.b_ang[k0, 0]) + 2 * RSI_VEL_NOISE * inside * u(n, 3)
         root[:, 10:13] = ang
         asset.write_root_state_to_sim(root, env_ids=env_ids)
 
@@ -308,14 +325,17 @@ class TrackReferenceAction(M.QddRealSkillReferenceAction):
         from mjlab_microduck.tasks import qdd_skill
 
         t = np.arange(self._n_sub) * env.physics_dt
-        cols = [m["joint_names"].index(n) for n in rc.QDD_ARM_SIDE_JOINTS]
+        cols = [m["joint_names"].index(n) for n in SIDE_JOINTS]
         f = lambda k: torch.tensor(qdd_skill.sample_table(m, t, k)[:, cols], dtype=torch.float32, device=self.device)  # noqa: E731
         self.side_q, self.side_dq = f("q"), f("dq")
-        self.side_ids = torch.tensor(self._entity.find_joints(list(rc.QDD_ARM_SIDE_JOINTS), preserve_order=True)[0], device=self.device)
+        found = self._entity.find_joints(list(SIDE_JOINTS), preserve_order=True)[0] if SIDE_JOINTS else []
+        self.side_ids = torch.tensor(found, dtype=torch.long, device=self.device)
 
     def apply_actions(self) -> None:
         i = self._index()
         super().apply_actions()
+        if not SIDE_JOINTS:
+            return
         bias = self._entity.data.encoder_bias[:, self.side_ids]
         self._entity.set_joint_position_target(self.side_q[i] - bias, joint_ids=self.side_ids)
         self._entity.set_joint_velocity_target(self.side_dq[i], joint_ids=self.side_ids)
@@ -425,12 +445,40 @@ def foot_slip(env, asset_cfg: SceneEntityCfg) -> torch.Tensor:
     return torch.nan_to_num((v * (_touch(env) & c.ref_down[c.step_index])).sum(-1))
 
 
+def peak_torque(joint: str) -> float:
+    """what the driver gives at a joint [N m]"""
+    if rc.V2:
+        return rc.qdd_v2.joint(joint)[4]
+    if joint.endswith("ankle_pitch"):
+        return rc.ANKLE_PEAK
+    return rc.ARM_PEAK if joint in rc.QDD_ARM_JOINT_NAMES else 11.0
+
+
+def toes_out(env, limit: float) -> torch.Tensor:
+    """COST [rad^2]: both hip yaws together turn the toes out by more than ``limit``"""
+    c = _cmd(env)
+    ids = env.__dict__.get("_track_yaw")
+    if ids is None:
+        ids = env.__dict__["_track_yaw"] = c.asset.find_joints(["l_hip_yaw", "r_hip_yaw"], preserve_order=True)[0]
+    q = c.asset.data.joint_pos[:, ids]
+    return torch.nan_to_num((q[:, 0] - q[:, 1] - limit).clamp(min=0).square())
+
+
+def ankle_torque(env) -> torch.Tensor:
+    """COST [(N m)^2]: heat of the ankle motors"""
+    c = _cmd(env)
+    ids = env.__dict__.get("_track_ankles")
+    if ids is None:
+        ids = env.__dict__["_track_ankles"] = c.asset.find_joints(["l_ankle_pitch", "r_ankle_pitch"])[0]
+    return torch.nan_to_num(c.asset.data.qfrc_actuator[:, ids].square().sum(-1))
+
+
 def torque_near_limit(env, fraction: float = 0.8) -> torch.Tensor:
     """COST [Nm]: joint torques above ``fraction`` of what the driver gives"""
     c = _cmd(env)
     lim = env.__dict__.get("_track_effort")
     if lim is None:
-        lim = torch.tensor([rc.qdd_v2.joint(n)[4] for n in c.asset.joint_names], device=env.device)
+        lim = torch.tensor([peak_torque(n) for n in c.asset.joint_names], device=env.device)
         env.__dict__["_track_effort"] = lim
     return torch.nan_to_num((c.asset.data.qfrc_actuator.abs() - fraction * lim).clamp(min=0)).sum(-1)
 
@@ -451,12 +499,8 @@ def _with_side_joints(inner):
     return rc.add_arm_side_joints(inner())
 
 
-def make_qdd_biped_track_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-    cfg = S.make_qdd_biped_dance_real_env_cfg(play=play)  # robot, signals, disturbances of the dance with still feet
+def _add_side_joints(robot) -> None:
     v2 = rc.qdd_v2
-    _, total = motion_times(load_motion())
-    cfg.episode_length_s = total + 1.0
-    robot = cfg.scene.entities["robot"]
     robot.spec_fn = partial(_with_side_joints, robot.spec_fn)
     arm = next(a for a in robot.articulation.actuators if "shoulder_pitch" in a.target_names_expr[0])
     mot, _, kp, kd, peak = v2.ARM_SIDE
@@ -464,6 +508,15 @@ def make_qdd_biped_track_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     robot.articulation = replace(robot.articulation, actuators=(*robot.articulation.actuators, side))
     home = {"l_shoulder_roll": rc.ARM_SIDE_HOME, "r_shoulder_roll": -rc.ARM_SIDE_HOME}
     robot.init_state = replace(robot.init_state, joint_pos={**dict(robot.init_state.joint_pos), **home})
+
+
+def make_qdd_biped_track_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+    cfg = S.make_qdd_biped_dance_real_env_cfg(play=play)  # robot, signals, disturbances of the dance with still feet
+    _, total = motion_times(load_motion())
+    cfg.episode_length_s = total + 1.0
+    robot = cfg.scene.entities["robot"]
+    if SIDE_JOINTS:
+        _add_side_joints(robot)
 
     if ANKLE_ROTOR:
         p = cfg.events["randomize_rotor"].params
@@ -513,6 +566,12 @@ def make_qdd_biped_track_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "action_rate_l2": rew(mj_mdp.action_rate_l2, ACTION_RATE_WEIGHT),
         **{k: o[k] for k in ("joint_torques", "dof_pos_limits", "knee_limit", "self_collisions", "termination", "bus_current")},
     }
+    if BUS_COST:
+        cfg.rewards["bus_current"] = replace(o["bus_current"], weight=BUS_COST[1], params={**o["bus_current"].params, "threshold_a": BUS_COST[0]})
+    if TOES_OUT:
+        cfg.rewards["toes_out"] = rew(toes_out, TOES_OUT_WEIGHT, limit=TOES_OUT)
+    if ANKLE_TORQUE_WEIGHT:
+        cfg.rewards["ankle_torque"] = rew(ankle_torque, ANKLE_TORQUE_WEIGHT)
     cfg.terminations["fell_over"].params["limit_angle"] = math.radians(FALL_TILT_DEG)
     cfg.curriculum = {}
     if not play:
@@ -520,17 +579,18 @@ def make_qdd_biped_track_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
             func=lost, params=dict(torso_z=LOST_TORSO_Z, foot_z=LOST_FOOT_Z, tilt=LOST_TILT)
         )
         cfg.events["push_robot"].params["velocity_range"] = {"x": PUSH, "y": PUSH, "yaw": (-0.4, 0.4)}
-        lo, hi = v2.ARM_SIDE_ARMATURE
+    if SIDE_JOINTS and not play:
+        lo, hi = rc.qdd_v2.ARM_SIDE_ARMATURE
         cfg.events["randomize_armature"].params["ranges"][r".*_shoulder_roll"] = (lo / 1.15, 1.15 * hi)
-    else:
+    if play:
         cfg.viewer.azimuth = 180.0
-        cfg.viewer.distance = 2.2
+        cfg.viewer.distance = 2.2 if rc.V2 else 1.3
     return cfg
 
 
 # --- what the controller needs ------------------------------------------------------------------------------------------
 def build_track_policy_io() -> dict:
-    """The dance policy_io (qdd_biped_real_skills.py) with this motion, its table over 16 joints and the new term."""
+    """The dance policy_io (qdd_biped_real_skills.py) with this motion, its table (v2.0: over 16 joints) and the new term."""
     io = S.build_dance_real_policy_io()
     m = load_motion()
     dur, total = motion_times(m)
@@ -554,7 +614,7 @@ def build_track_policy_io() -> dict:
     tb = table(m)
     rnd = lambda a, k: np.round(np.asarray(a, dtype=float), k).tolist()  # noqa: E731
     io["skill"].update(
-        name=MOTION, description="Bling-Bang-Bang-Born: a person's dance, 12 s with steps", duration_s=dur, settle_s=SETTLE_S,
+        name=MOTION, description=DESCRIPTION[MOTION], duration_s=dur, settle_s=SETTLE_S,
         total_s=total, n_steps=n, support="steps", source=m["source"],
         reference=dict(
             format="mochi-skill-reference-1", dt=tb["dt"], joint_order=tb["joint_names"], q=rnd(tb["q"], 5), dq=rnd(tb["dq"], 4),
