@@ -69,6 +69,24 @@ def _iteration_of(checkpoint_path: Path | None) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _policy_io_from_runner(runner) -> dict[str, str]:
+    import tempfile
+
+    import onnx
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt = str(Path(tmp) / "model_0.pt")
+        for name in ("writer", "logger_type"):  # only set when a training starts
+            if not hasattr(runner.logger, name):
+                setattr(runner.logger, name, None)
+        runner.save(ckpt)
+        props = onnx.load(str(runner._get_export_paths(ckpt)[2])).metadata_props
+    found = {p.key: p.value for p in props if p.key.startswith("policy_io")}
+    if "policy_io" not in found:
+        print("[WARN] no policy_io in this ONNX: the robot's controller will refuse it")
+    return found
+
+
 def run_export(task_id: str, cfg: ExportConfig) -> ExportResult:
     configure_torch_backends()
 
@@ -301,6 +319,10 @@ def run_export(task_id: str, cfg: ExportConfig) -> ExportResult:
 
         skill = runner.env.unwrapped.command_manager.get_term("skill")
         metadata.update(skill_onnx_metadata(skill.spec))
+    if "QddBiped" in task_id and "policy_io" not in metadata:
+        # Every other QDD task: the contract its runner attaches to the ONNX of each checkpoint in
+        # training. Without it the controller refuses the file (shuffle dance, 2027-01-02).
+        metadata.update(_policy_io_from_runner(runner))
     attach_metadata_to_onnx(onnx_path, metadata)
 
     print(f"Written {onnx_path}")
